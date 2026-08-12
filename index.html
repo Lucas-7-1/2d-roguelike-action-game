@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="theme-color" content="#0a0a1f" />
+    <meta name="description" content="霓虹深渊 · 肉鸽闯关2D动作游戏。手机电脑都能玩，打开即战。" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="霓虹深渊" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='104' fill='%230a0a1f'/%3E%3Crect x='16' y='16' width='480' height='480' rx='92' fill='none' stroke='%237ef9e0' stroke-width='14' opacity='.65'/%3E%3Cpath d='M256 104 L392 400 L256 336 L120 400 Z' fill='%237ef9e0'/%3E%3Ccircle cx='256' cy='300' r='26' fill='%2305050f'/%3E%3C/svg%3E"
+    />
+    <link
+      rel="apple-touch-icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' fill='%230a0a1f'/%3E%3Cpath d='M256 104 L392 400 L256 336 L120 400 Z' fill='%237ef9e0'/%3E%3Ccircle cx='256' cy='300' r='26' fill='%2305050f'/%3E%3C/svg%3E"
+    />
+    <title>霓虹深渊 · NEON ABYSS ROGUE</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@500;600;700&family=Noto+Sans+SC:wght@400;700;900&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      /* 首屏加载动画：在游戏脚本准备好之前显示，避免白屏 */
+      #boot {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 18px;
+        background: #05050f;
+        color: #7ef9e0;
+        font-family: "Rajdhani", "Noto Sans SC", system-ui, sans-serif;
+        z-index: 9999;
+        transition: opacity 0.45s ease;
+      }
+      #boot.hide { opacity: 0; pointer-events: none; }
+      #boot .ring {
+        width: 54px; height: 54px;
+        border: 3px solid rgba(126, 249, 224, 0.18);
+        border-top-color: #7ef9e0;
+        border-radius: 50%;
+        animation: bootspin 0.9s linear infinite;
+      }
+      @keyframes bootspin { to { transform: rotate(360deg); } }
+      #boot .t { letter-spacing: 0.35em; font-size: 13px; opacity: 0.75; text-transform: uppercase; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+
+    <div id="boot">
+      <div class="ring"></div>
+      <div class="t">NEON ABYSS · 载入中</div>
+    </div>
+
+    <script type="module" src="/src/main.tsx"></script>
+
+    <script>
+      // 移除首屏加载动画
+      window.addEventListener('load', function () {
+        setTimeout(function () {
+          var b = document.getElementById('boot');
+          if (b) { b.classList.add('hide'); setTimeout(function () { b.remove(); }, 500); }
+        }, 300);
+      });
+
+      // 仅在网页托管(http/https)时启用 PWA 安装与离线缓存；
+      // 直接双击打开本地文件(file://)时自动跳过，不会报错。
+      (function () {
+        var isWeb = location.protocol === 'http:' || location.protocol === 'https:';
+        if (!isWeb) return;
+
+        var manifest = {
+          name: '霓虹深渊 · NEON ABYSS ROGUE',
+          short_name: '霓虹深渊',
+          start_url: '.',
+          scope: '.',
+          display: 'standalone',
+          orientation: 'any',
+          background_color: '#05050f',
+          theme_color: '#0a0a1f',
+          lang: 'zh-CN',
+          categories: ['games'],
+          icons: [
+            {
+              src:
+                "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' fill='%230a0a1f'/%3E%3Cpath d='M256 104 L392 400 L256 336 L120 400 Z' fill='%237ef9e0'/%3E%3Ccircle cx='256' cy='300' r='26' fill='%2305050f'/%3E%3C/svg%3E",
+              sizes: 'any',
+              type: 'image/svg+xml',
+              purpose: 'any maskable'
+            }
+          ]
+        };
+        try {
+          var blob = new Blob([JSON.stringify(manifest)], { type: 'application/manifest+json' });
+          var link = document.createElement('link');
+          link.rel = 'manifest';
+          link.href = URL.createObjectURL(blob);
+          document.head.appendChild(link);
+        } catch (e) {}
+
+        if ('serviceWorker' in navigator) {
+          window.addEventListener('load', function () {
+            navigator.serviceWorker.register('./sw.js').catch(function () {});
+          });
+        }
+      })();
+    </script>
+
+    <noscript>
+      <div style="padding:24px;text-align:center;color:#7ef9e0;background:#05050f;font-family:sans-serif">
+        请在浏览器设置中开启 JavaScript，然后刷新页面即可游玩《霓虹深渊》。
+      </div>
+    </noscript>
+  </body>
+</html>

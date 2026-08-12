@@ -1,0 +1,22 @@
+{
+  "name": "霓虹深渊 · Neon Abyss Rogue",
+  "short_name": "霓虹深渊",
+  "description": "2D Action Roguelite Neon Arena Shooter",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "orientation": "landscape",
+  "background_color": "#05050f",
+  "theme_color": "#0a0a1f",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
