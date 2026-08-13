@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { Upgrade } from '../game/upgrades';
 import type { GameOverResult, ShopOffer } from '../game/engine';
 import { CORES, CORE_MAP, RESONANCE_T2, RESONANCE_T3, coreWeaponSynergy, SYNERGY_META } from '../game/cores';
-import { WEAPONS } from '../game/weapons';
+import { WEAPONS, type WeaponKind } from '../game/weapons';
 import { type Relic } from '../game/relics';
 import { ENCHANTS } from '../game/enchants';
 import { formatTime, type ScoreEntry } from '../game/storage';
@@ -23,10 +23,9 @@ const pathLabel: Record<string, string> = {
 export function Panel({ children, className = '' }: { children: React.ReactNode; className?: string }) {
   return (
     <div
-      className={`relative overflow-hidden rounded-2xl border border-cyan-300/20 bg-[#0b0b1e]/85 shadow-[0_0_60px_-12px_rgba(126,249,224,0.35)] backdrop-blur-md ${className}`}
+      className={`tactical-panel relative overflow-hidden ${className}`}
     >
-      <div className="pointer-events-none absolute inset-0 grid-bg opacity-40" />
-      <div className="relative">{children}</div>
+      {children}
     </div>
   );
 }
@@ -44,10 +43,10 @@ export function NeonButton({
 }) {
   const styles =
     variant === 'primary'
-      ? 'bg-gradient-to-r from-cyan-400 to-emerald-300 text-[#04121a] shadow-[0_0_28px_-4px_rgba(126,249,224,0.8)] hover:brightness-110'
+      ? 'border border-[#9df7dc] bg-[#5cf0c2] text-[#041016] shadow-[0_10px_32px_-14px_rgba(92,240,194,0.72)] hover:bg-[#9df7dc]'
       : variant === 'danger'
-        ? 'border border-rose-400/60 text-rose-200 hover:bg-rose-500/15'
-        : 'border border-cyan-300/40 text-cyan-100 hover:bg-cyan-400/10';
+        ? 'border border-[#ff6b65]/60 text-[#ff9c91] hover:bg-[#ff6b65]/12'
+        : 'border border-[#86a6a8]/40 text-[#dff7ef] hover:border-[#9df7dc]/60 hover:bg-[#5cf0c2]/8';
   return (
     <button
       onClick={() => {
@@ -55,7 +54,7 @@ export function NeonButton({
         sfx.click();
         onClick();
       }}
-      className={`font-display cursor-pointer rounded-xl px-6 py-3 text-lg font-bold tracking-widest uppercase transition active:scale-95 ${styles} ${className}`}
+      className={`font-display cursor-pointer px-6 py-3 text-base font-bold tracking-[0.16em] uppercase transition active:scale-[0.98] ${styles} ${className}`}
     >
       {children}
     </button>
@@ -65,13 +64,13 @@ export function NeonButton({
 export function ScoreTable({ scores, highlight }: { scores: ScoreEntry[]; highlight?: number }) {
   return (
     <div className="w-full">
-      <div className="font-display mb-2 flex items-center gap-2 text-xs tracking-[0.3em] text-cyan-300/70 uppercase">
-        <span className="h-px flex-1 bg-cyan-300/20" />
-        名人堂 · HALL OF FAME
-        <span className="h-px flex-1 bg-cyan-300/20" />
+      <div className="font-display mb-2 flex items-center gap-2 text-[10px] tracking-[0.28em] text-[#86a6a8] uppercase">
+        <span className="h-px flex-1 bg-[#86a6a8]/20" />
+        最近信标
+        <span className="h-px flex-1 bg-[#86a6a8]/20" />
       </div>
       {scores.length === 0 ? (
-        <p className="py-3 text-center text-sm text-slate-400">还没有记录，成为第一个传说。</p>
+        <p className="py-3 text-center text-sm text-[#607e80]">尚无返航记录</p>
       ) : (
         <ul className="space-y-1">
           {scores.slice(0, 5).map((s, i) => {
@@ -79,18 +78,18 @@ export function ScoreTable({ scores, highlight }: { scores: ScoreEntry[]; highli
             return (
               <li
                 key={s.date + '-' + i}
-                className={`flex items-center gap-3 rounded-lg px-3 py-1.5 text-sm ${
-                  isNew ? 'bg-cyan-400/15 text-cyan-100 ring-1 ring-cyan-300/50' : 'text-slate-300 odd:bg-white/5'
+                className={`flex items-center gap-3 border-l px-3 py-1.5 text-sm ${
+                  isNew ? 'border-[#5cf0c2] bg-[#5cf0c2]/8 text-[#dff7ef]' : 'border-transparent text-[#a9c3c1] odd:bg-white/[.025]'
                 }`}
               >
-                <span className={`font-display w-6 text-lg font-bold ${i === 0 ? 'text-amber-300' : 'text-slate-500'}`}>
+                <span className={`font-display w-6 text-lg font-bold ${i === 0 ? 'text-[#c6a968]' : 'text-[#607e80]'}`}>
                   {i + 1}
                 </span>
-                <span className="font-display flex-1 text-lg font-bold tabular-nums text-white">
+                <span className="font-display flex-1 text-lg font-bold tabular-nums text-[#dff7ef]">
                   {s.score.toLocaleString()}
                 </span>
-                <span className="text-xs text-cyan-300/80">第 {s.wave} 波</span>
-                <span className="w-12 text-right text-xs tabular-nums text-slate-400">{formatTime(s.time)}</span>
+                <span className="text-xs text-[#5cf0c2]/80">第 {s.wave} 波</span>
+                <span className="w-12 text-right text-xs tabular-nums text-[#607e80]">{formatTime(s.time)}</span>
               </li>
             );
           })}
@@ -100,44 +99,53 @@ export function ScoreTable({ scores, highlight }: { scores: ScoreEntry[]; highli
   );
 }
 
-/* ---------- enemy codex shapes (inline SVG) ---------- */
-
-function EnemyGlyph({ sides, color }: { sides: number; color: string }) {
-  const pts = [];
-  if (sides === 0) {
-    return (
-      <svg viewBox="0 0 40 40" className="h-9 w-9">
-        <circle cx="20" cy="20" r="12" fill={color} opacity="0.9" style={{ filter: `drop-shadow(0 0 6px ${color})` }} />
-        <circle cx="20" cy="20" r="5" fill="#fff" opacity="0.7" />
-      </svg>
-    );
-  }
-  for (let i = 0; i < sides; i++) {
-    const a = (i / sides) * Math.PI * 2 - Math.PI / 2;
-    pts.push(`${20 + Math.cos(a) * 13},${20 + Math.sin(a) * 13}`);
-  }
+function WeaponGlyph({ kind, color, className = '' }: { kind: WeaponKind; color: string; className?: string }) {
+  const common = { fill: 'none', stroke: color, strokeWidth: 2, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const };
   return (
-    <svg viewBox="0 0 40 40" className="h-9 w-9">
-      <polygon
-        points={pts.join(' ')}
-        fill={color}
-        stroke="#fff"
-        strokeOpacity="0.5"
-        strokeWidth="1.5"
-        style={{ filter: `drop-shadow(0 0 6px ${color})` }}
-      />
+    <svg viewBox="0 0 56 56" className={className} aria-hidden="true">
+      <circle cx="28" cy="28" r="25" fill="rgba(255,255,255,.018)" stroke="rgba(134,166,168,.18)" />
+      {kind === 'melee' && (
+        <g {...common}>
+          <path d="M14 42 37 19l7-7-3 10-23 23Z" fill={`${color}28`} />
+          <path d="m13 34 9 9M10 43l5 4" stroke="#c6a968" />
+          <path d="m22 38 18-18" stroke="#dff7ef" strokeWidth="1.2" />
+        </g>
+      )}
+      {kind === 'shotgun' && (
+        <g {...common}>
+          <path d="M10 25h31l5 5-5 5H24l-6 8h-7l5-11h-6Z" fill={`${color}22`} />
+          <path d="M22 25v10M38 26v8" stroke="#dff7ef" strokeWidth="1.2" />
+        </g>
+      )}
+      {kind === 'rifle' && (
+        <g {...common}>
+          <path d="M8 25h35l5 3-5 3H25l-6 10h-7l5-10H8Z" fill={`${color}22`} />
+          <path d="M25 22h12M28 25v6" stroke="#dff7ef" strokeWidth="1.2" />
+        </g>
+      )}
+      {kind === 'laser' && (
+        <g {...common}>
+          <path d="M9 30h24l5-7 9 5-9 5-5-3H19l-5 9H9l4-9Z" fill={`${color}22`} />
+          <path d="M38 28h10" stroke="#dff7ef" strokeWidth="1.2" />
+          <circle cx="30" cy="30" r="3" fill={color} stroke="none" />
+        </g>
+      )}
     </svg>
   );
 }
 
-const BESTIARY: { name: string; sides: number; color: string; desc: string }[] = [
-  { name: '追猎者', sides: 3, color: '#ff4d6d', desc: '成群逼近' },
-  { name: '疾行者', sides: 3, color: '#ffd166', desc: '高速蛇形' },
-  { name: '织网者', sides: 5, color: '#c77dff', desc: '远程弹幕' },
-  { name: '重装者', sides: 4, color: '#ff7b29', desc: '皮糙肉厚' },
-  { name: '自爆客', sides: 0, color: '#ff5ea8', desc: '近身殉爆' },
-  { name: '深渊领主', sides: 6, color: '#ff2e63', desc: '每 5 波降临' },
-];
+function CoreGlyph({ id, color, className = '' }: { id: string; color: string; className?: string }) {
+  return (
+    <svg viewBox="0 0 56 56" className={className} aria-hidden="true" fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="28" cy="28" r="25" fill="rgba(255,255,255,.018)" stroke="rgba(134,166,168,.18)" />
+      {id === 'singularity' && <><circle cx="28" cy="28" r="12" /><circle cx="28" cy="28" r="4" fill={color} /><path d="M8 28h8M40 28h8M28 8v8M28 40v8" /></>}
+      {id === 'phaseblade' && <><path d="m15 40 25-25M22 43l21-21" /><path d="m13 29 7-7M36 36l7-7" stroke="#dff7ef" /></>}
+      {id === 'bulletstorm' && <><path d="M12 20h25M16 28h28M12 36h25" /><path d="m37 16 8 4-8 4M44 24l7 4-7 4M37 32l8 4-8 4" fill={`${color}22`} /></>}
+      {id === 'bloodpact' && <path d="M28 11c0 0-12 14-12 24a12 12 0 0 0 24 0c0-10-12-24-12-24Z" fill={`${color}1f`} />}
+      {id === 'chronofield' && <><circle cx="28" cy="28" r="15" /><path d="M28 18v11l8 5M28 8v5M28 43v5M8 28h5M43 28h5" /></>}
+    </svg>
+  );
+}
 
 export function StartScreen({
   scores,
@@ -151,103 +159,68 @@ export function StartScreen({
   onToggleCheat: () => void;
 }) {
   return (
-    <div className="anim-in flex h-full w-full items-start justify-center overflow-y-auto p-3 sm:items-center">
-      <Panel className="w-full max-w-lg p-5 sm:p-7">
-        <div className="relative">
-          <p className="font-display text-[11px] tracking-[0.5em] text-fuchsia-300/80 uppercase">Roguelite Arena</p>
-          <h1
-            className="glitch font-display mt-1 bg-gradient-to-b from-white via-cyan-200 to-cyan-500 bg-clip-text text-5xl font-black tracking-wider text-transparent drop-shadow-[0_0_25px_rgba(126,249,224,0.5)] sm:text-6xl"
-            data-text="霓虹深渊"
-          >
-            霓虹深渊
-          </h1>
-          <p className="font-display mt-1 text-sm tracking-[0.35em] text-cyan-200/60 uppercase">Neon Abyss Rogue</p>
-        </div>
+    <div className="anim-in flex h-full w-full items-center justify-center overflow-hidden bg-[#041016]/35 p-3 sm:p-6 lg:p-8">
+      <div className="grid w-full max-w-5xl gap-4 lg:h-full lg:max-h-[720px] lg:grid-cols-[1.35fr_.65fr]">
+        <Panel className="start-panel min-h-[520px] p-5 sm:min-h-[600px] sm:p-8 lg:h-full lg:min-h-0 lg:p-10">
+          <div className="sonar-mark pointer-events-none absolute -right-36 -top-32 h-[440px] w-[440px] opacity-55 sm:h-[520px] sm:w-[520px]" />
+          <div className="start-content relative flex h-full min-h-0 flex-col">
+            <p className="font-display text-[11px] font-bold tracking-[0.42em] text-[#5cf0c2] uppercase">Abyss survey / Run 01</p>
+            <h1 className="start-title font-display mt-4 max-w-xl text-5xl font-black leading-[0.9] tracking-[0.08em] text-[#dff7ef] sm:mt-5 sm:text-7xl">
+              霓虹<br className="start-title-break" /><span className="text-[#5cf0c2]">深渊</span>
+            </h1>
+            <p className="font-display mt-3 text-xs tracking-[0.28em] text-[#86a6a8] uppercase sm:mt-4 sm:text-sm">Neon Abyss Rogue</p>
+            <p className="mt-5 max-w-md text-sm leading-6 text-[#a9c3c1] sm:mt-8 sm:leading-7">
+              进入失联区，清除 15 波异变信号。选择一枚核心与一件武器；其余规则，在战斗里学会。
+            </p>
 
-        <div className="mt-5 grid grid-cols-2 gap-2 text-sm text-slate-300">
-          <div className="rounded-lg border border-white/10 bg-white/5 px-3 py-2">
-            <span className="text-cyan-300">WASD / ←↑↓→</span>
-            <br />
-            移动（自动开火）
-          </div>
-          <div className="rounded-lg border border-white/10 bg-white/5 px-3 py-2">
-            <span className="text-cyan-300">空格 / 点击右侧</span>
-            <br />
-            无敌冲刺斩击
-          </div>
-          <div className="rounded-lg border border-white/10 bg-white/5 px-3 py-2">
-            <span className="text-cyan-300">左侧拖拽</span>
-            <br />
-            移动摇杆（手机）
-          </div>
-          <div className="rounded-lg border border-white/10 bg-white/5 px-3 py-2">
-            <span className="text-cyan-300">ESC / P</span>
-            <br />
-            暂停
-          </div>
-        </div>
-
-        <div className="font-display mt-2 text-center text-xs tracking-[0.2em] text-emerald-200/75 uppercase">
-          Q / E / Shift · 充满后释放全屏超载爆发
-        </div>
-
-        {/* codex */}
-        <div className="mt-4">
-          <div className="font-display mb-1.5 text-[10px] tracking-[0.35em] text-slate-500 uppercase">
-            威胁图鉴 · Codex
-          </div>
-          <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
-            {BESTIARY.map((b) => (
-              <div
-                key={b.name}
-                className="group flex flex-col items-center rounded-lg border border-white/10 bg-black/30 px-1 py-2 transition hover:-translate-y-0.5 hover:border-white/25"
-              >
-                <EnemyGlyph sides={b.sides} color={b.color} />
-                <span className="mt-1 text-xs font-bold text-slate-200">{b.name}</span>
-                <span className="text-[10px] text-slate-500 group-hover:text-slate-300">{b.desc}</span>
+            <div className="mt-auto pt-5 sm:pt-10">
+              <NeonButton onClick={onStart} className="w-full max-w-sm sm:w-auto sm:min-w-72">
+                开始下潜 <span aria-hidden="true">→</span>
+              </NeonButton>
+              <div className="mt-3 flex items-center justify-between gap-3">
+                <p className="font-display text-[10px] tracking-[0.22em] text-[#607e80] uppercase">Enter 快速开始</p>
+                <button
+                  onClick={() => { sfx.unlock(); sfx.click(); onToggleCheat(); }}
+                  className={`font-display border px-2 py-1 text-[9px] font-bold tracking-[0.14em] uppercase transition lg:hidden ${cheat ? 'border-[#c6a968]/60 text-[#dccb9a]' : 'border-[#607e80]/25 text-[#607e80]'}`}
+                >
+                  {cheat ? '开发模式 ON' : '开发模式'}
+                </button>
               </div>
-            ))}
+            </div>
           </div>
-        </div>
+        </Panel>
 
-        <div className="mt-3 rounded-lg border border-amber-300/20 bg-amber-400/5 px-3 py-2 text-center text-xs text-amber-200/80">
-          <span className="font-bold text-amber-300">新机制：</span> 危险禁区（持续灼烧） · 完美闪避（Q前瞬闪可时停回能） · 处决（残血增伤） · 挑战奖励（无伤/限时/连杀）
-        </div>
-        <p className="mt-3 text-center text-sm text-slate-400">
-          清除每一波敌人，选择强化，活到第 <span className="text-amber-300">5 / 10 / 15</span> 波挑战首领。
-        </p>
+        <div className="hidden min-h-0 flex-col gap-4 lg:flex">
+          <Panel className="min-h-0 flex-1 overflow-y-auto p-5">
+            <p className="hud-label">基础操作</p>
+            <div className="mt-4 space-y-3 text-sm text-[#b9cfcc]">
+              <div className="flex items-center gap-3"><span className="control-key">WASD</span><span>移动 · 自动锁定攻击</span></div>
+              <div className="flex items-center gap-3"><span className="control-key">Space</span><span>无敌冲刺</span></div>
+              <div className="flex items-center gap-3"><span className="control-key">Q</span><span>核心技</span></div>
+              <div className="flex items-center gap-3"><span className="control-key">J</span><span>近战武器主动挥砍</span></div>
+            </div>
+          </Panel>
 
-        <div className="mt-5 flex justify-center">
-          <NeonButton onClick={onStart} className="w-full anim-glow">
-            ▶ 开始闯关
-          </NeonButton>
-        </div>
-        <div className="mt-2 flex items-center justify-center gap-3 text-xs tracking-widest text-slate-500 uppercase">
-          <span>按 Enter 快速开始</span>
-          <span className="text-slate-700">·</span>
+          <Panel className="p-5">
+            <ScoreTable scores={scores} />
+          </Panel>
+
           <button
             onClick={() => {
               sfx.unlock();
               sfx.click();
               onToggleCheat();
             }}
-            className={`cursor-pointer rounded-full border px-3 py-1 font-bold transition active:scale-95 ${
+            className={`font-display self-end border px-3 py-2 text-[10px] font-bold tracking-[0.18em] uppercase transition ${
               cheat
-                ? 'border-amber-300/70 bg-amber-400/15 text-amber-300 anim-glow'
-                : 'border-white/15 text-slate-400 hover:border-cyan-300/40 hover:text-cyan-200'
+                ? 'border-[#c6a968]/70 bg-[#c6a968]/10 text-[#dccb9a]'
+                : 'border-[#607e80]/25 text-[#607e80] hover:border-[#86a6a8]/50 hover:text-[#a9c3c1]'
             }`}
           >
-            {cheat ? '★ 作弊已开启' : '开发者模式'}
+            {cheat ? '开发模式已开启' : '开发模式'}
           </button>
         </div>
-        <p className="mt-1 text-center text-[10px] tracking-widest text-slate-600 uppercase">
-          作弊模式：无敌、三倍射速、必定暴击、无限超载 · ↑↑↓↓←→←→ B A
-        </p>
-
-        <div className="mt-5">
-          <ScoreTable scores={scores} />
-        </div>
-      </Panel>
+      </div>
     </div>
   );
 }
@@ -256,101 +229,69 @@ export function CoreSelectScreen({ onPick, onBack }: { onPick: (id: string) => v
   const [sel, setSel] = useState(CORES[0].id);
   const core = CORES.find((c) => c.id === sel)!;
   return (
-    <div className="flex h-full w-full items-start justify-center overflow-y-auto bg-[#05050f]/85 p-3 backdrop-blur-sm sm:items-center">
-      <div className="w-full max-w-3xl">
-        <div className="anim-in mb-3 text-center">
-          <p className="font-display text-[11px] tracking-[0.5em] text-fuchsia-300/80 uppercase">Choose Your Core</p>
-          <h2 className="font-display text-3xl font-black tracking-widest text-white sm:text-4xl">选择核心</h2>
-          <p className="mt-1 text-xs text-slate-400">核心 = 你的大招与流派。局内的模组（小技能）会与核心共鸣，越共鸣越爆炸。</p>
-        </div>
-
-        <div className="grid grid-cols-5 gap-1.5 sm:gap-2">
-          {CORES.map((c) => {
-            const active = c.id === sel;
-            return (
-              <button
-                key={c.id}
-                onClick={() => { sfx.click(); setSel(c.id); }}
-                className={`relative flex flex-col items-center rounded-xl border-2 px-1 py-2.5 transition active:scale-95 ${
-                  active ? 'bg-white/10' : 'border-white/10 bg-black/30 hover:border-white/25'
-                }`}
-                style={active ? { borderColor: c.color, boxShadow: `0 0 22px -6px ${c.color}` } : undefined}
-              >
-                <span className="text-2xl leading-none" style={{ color: c.color, textShadow: `0 0 14px ${c.color}` }}>{c.icon}</span>
-                <span className={`font-display mt-1 text-[10px] font-bold sm:text-xs ${active ? 'text-white' : 'text-slate-400'}`}>{c.name}</span>
-              </button>
-            );
-          })}
-        </div>
-
-        <div
-          key={core.id}
-          className="anim-pop mt-3 overflow-hidden rounded-2xl border-2 bg-[#0b0b1e]/95 p-4 sm:p-5"
-          style={{ borderColor: core.color + '66' }}
-        >
-          <div className="flex items-start gap-3">
-            <div
-              className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl text-3xl"
-              style={{ background: core.color + '22', color: core.color, boxShadow: `inset 0 0 20px ${core.color}44` }}
-            >
-              {core.icon}
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="font-display text-xl font-black text-white">{core.name}</div>
-              <div className="font-display text-[10px] tracking-[0.3em] uppercase" style={{ color: core.color }}>{core.en}</div>
-              <div className="mt-0.5 text-sm text-slate-300">{core.tagline}</div>
-            </div>
-          </div>
-
-          <div className="mt-3 space-y-1.5 text-sm">
-            <div className="rounded-lg border border-white/10 bg-white/5 px-3 py-2">
-              <span className="font-display mr-2 text-[10px] tracking-widest uppercase" style={{ color: core.color }}>大招</span>
-              <span className="text-slate-200">{core.active}</span>
-            </div>
-            <div className="rounded-lg border border-white/10 bg-white/5 px-3 py-2">
-              <span className="font-display mr-2 text-[10px] tracking-widest text-slate-400 uppercase">被动</span>
-              <span className="text-slate-300">{core.passive}</span>
-            </div>
-          </div>
-
-          <div className="mt-3">
-            <div className="font-display mb-1.5 text-[10px] tracking-[0.28em] text-slate-500 uppercase">
-              共鸣模组 · 拿到即累积共鸣
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {core.resonant.map((label) => (
-                <span
-                  key={label}
-                  className="rounded-full border px-2 py-0.5 text-[11px] font-bold"
-                  style={{ borderColor: core.color + '55', color: core.color, background: core.color + '14' }}
+    <div className="selection-shell flex h-full w-full items-start justify-center overflow-y-auto bg-[#041016]/90 p-4 backdrop-blur-sm">
+      <Panel className="selection-panel anim-in grid w-full max-w-5xl gap-0 md:grid-cols-[280px_1fr]">
+        <aside className="selection-aside border-b border-[#86a6a8]/18 p-4 md:border-r md:border-b-0 md:p-6">
+          <p className="hud-label">01 / 核心</p>
+          <h2 className="font-display mt-1 text-2xl font-black tracking-[0.12em] text-[#dff7ef] md:mt-2 md:text-3xl">选择核心</h2>
+          <p className="selection-description mt-1 text-[11px] leading-5 text-[#607e80] md:mt-2 md:text-xs">决定核心技与构筑方向。</p>
+          <div className="selection-rail core-rail mt-3 grid grid-cols-5 gap-1.5 md:mt-5 md:grid-cols-1 md:gap-2">
+            {CORES.map((c) => {
+              const active = c.id === sel;
+              return (
+                <button
+                  key={c.id}
+                  title={c.name}
+                  onClick={() => { sfx.click(); setSel(c.id); }}
+                  className={`selection-option flex flex-col items-center justify-center gap-1 border p-1.5 text-center transition active:scale-[.98] md:flex-row md:justify-start md:gap-3 md:p-2 md:text-left ${active ? 'border-[#5cf0c2]/70 bg-[#5cf0c2]/8' : 'border-[#86a6a8]/14 bg-black/10 hover:border-[#86a6a8]/35'}`}
                 >
-                  {label}
-                </span>
-              ))}
+                  <CoreGlyph id={c.id} color={active ? c.color : '#607e80'} className="h-10 w-10 shrink-0 md:h-12 md:w-12" />
+                  <span className="selection-option-label hidden min-w-0 md:block"><span className={`font-display block truncate text-xs font-bold ${active ? 'text-[#dff7ef]' : 'text-[#86a6a8]'}`}>{c.name}</span><span className="font-display mt-1 block text-[8px] tracking-[.13em] text-[#607e80]">{c.en}</span></span>
+                </button>
+              );
+            })}
+          </div>
+        </aside>
+
+        <section key={core.id} className="selection-detail anim-pop flex min-h-0 flex-col p-4 md:min-h-[540px] md:p-8">
+          <div className="flex items-start gap-4 md:gap-5">
+            <CoreGlyph id={core.id} color={core.color} className="h-16 w-16 shrink-0 md:h-28 md:w-28" />
+            <div className="min-w-0 flex-1">
+              <p className="hud-label">{core.en}</p>
+              <h3 className="font-display mt-1 text-2xl font-black text-[#dff7ef] md:mt-2 md:text-3xl">{core.name}</h3>
+              <p className="mt-1 text-xs leading-5 text-[#a9c3c1] md:mt-3 md:text-sm md:leading-6">{core.tagline}</p>
             </div>
           </div>
 
-          <div className="mt-3 grid gap-1.5 sm:grid-cols-2">
-            <div className="rounded-lg border border-cyan-300/20 bg-cyan-400/5 px-3 py-2 text-xs text-cyan-100">
-              <span className="font-display mr-1.5 font-black">T2</span>
-              <span className="text-slate-400">（{RESONANCE_T2} 共鸣）</span>
-              <div className="mt-0.5 text-slate-300">{core.tier2}</div>
+          <div className="mt-4 grid gap-2 md:mt-6 md:grid-cols-2 md:gap-3">
+            <div className="border border-[#86a6a8]/16 bg-white/[.025] p-3 md:p-4">
+              <p className="hud-label" style={{ color: core.color }}>核心技 · Q</p>
+              <p className="mt-1 text-xs leading-5 text-[#dff7ef] md:mt-2 md:text-sm md:leading-6">{core.active}</p>
             </div>
-            <div className="rounded-lg border border-amber-300/25 bg-amber-400/5 px-3 py-2 text-xs text-amber-100">
-              <span className="font-display mr-1.5 font-black">T3</span>
-              <span className="text-slate-400">（{RESONANCE_T3} 共鸣）</span>
-              <div className="mt-0.5 text-slate-300">{core.tier3}</div>
+            <div className="border border-[#86a6a8]/16 bg-white/[.025] p-3 md:p-4">
+              <p className="hud-label">常驻被动</p>
+              <p className="mt-1 text-xs leading-5 text-[#a9c3c1] md:mt-2 md:text-sm md:leading-6">{core.passive}</p>
             </div>
           </div>
-        </div>
 
-        <div className="mt-3 flex gap-2">
-          <NeonButton onClick={() => onPick(core.id)} className="flex-1">
-            下一步：选择武器 ➔
-          </NeonButton>
-          <NeonButton variant="ghost" onClick={onBack}>返回</NeonButton>
-        </div>
-      </div>
+          <div className="selection-desktop-only mt-5 hidden md:block">
+            <p className="hud-label">共鸣方向</p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {core.resonant.map((label) => <span key={label} className="border px-2 py-1 text-[10px] font-bold" style={{ borderColor: core.color + '44', color: core.color, background: core.color + '0d' }}>{label}</span>)}
+            </div>
+          </div>
+
+          <div className="selection-desktop-only mt-5 hidden gap-px bg-[#86a6a8]/12 md:grid md:grid-cols-2">
+            <div className="bg-[#071a22] p-4 text-xs leading-5 text-[#a9c3c1]"><span className="font-display mr-2 font-black text-[#5cf0c2]">T2 / {RESONANCE_T2}</span>{core.tier2}</div>
+            <div className="bg-[#071a22] p-4 text-xs leading-5 text-[#a9c3c1]"><span className="font-display mr-2 font-black text-[#c6a968]">T3 / {RESONANCE_T3}</span>{core.tier3}</div>
+          </div>
+
+          <div className="mt-4 flex gap-2 md:mt-auto md:pt-6">
+            <NeonButton onClick={() => onPick(core.id)} className="flex-1">确认核心 · 下一步 →</NeonButton>
+            <NeonButton variant="ghost" onClick={onBack}>返回</NeonButton>
+          </div>
+        </section>
+      </Panel>
     </div>
   );
 }
@@ -367,7 +308,7 @@ export function VictoryScreen({
   onFinish: () => void;
 }) {
   return (
-    <div className="flex h-full w-full items-center justify-center bg-[#02100a]/80 p-4 backdrop-blur-sm">
+    <div className="flow-shell flex h-full w-full items-start justify-center overflow-y-auto bg-[#02100a]/80 p-4 backdrop-blur-sm">
       <Panel className="anim-pop w-full max-w-md border-emerald-300/40 p-7 text-center shadow-[0_0_70px_-10px_rgba(52,211,153,0.6)]">
         <p className="font-display text-[11px] tracking-[0.5em] text-emerald-300/80 uppercase">Abyss Cleared</p>
         <h2 className="font-display mt-1 text-4xl font-black tracking-[0.2em] text-emerald-300 drop-shadow-[0_0_24px_rgba(52,211,153,0.8)]">
@@ -413,7 +354,7 @@ export function EnchantSelectScreen({
   const [sel, setSel] = useState(offers[0]?.id ?? available[0]?.id ?? ENCHANTS[0].id);
   const ench = offers.find((e) => e.id === sel) ?? offers[0] ?? available[0] ?? ENCHANTS[0];
   return (
-    <div className="flex h-full w-full items-start justify-center overflow-y-auto bg-[#05050f]/90 p-3 backdrop-blur-md sm:items-center">
+    <div className="flow-shell flex h-full w-full items-start justify-center overflow-y-auto bg-[#05050f]/90 p-3 backdrop-blur-md">
       <div className="w-full max-w-3xl">
         <div className="anim-in mb-3 text-center">
           <p className="font-display text-[11px] tracking-[0.5em] text-fuchsia-300 uppercase anim-glow">Enchant Forge</p>
@@ -501,7 +442,7 @@ export function RelicSelectScreen({ offers, onPick }: { offers: Relic[]; onPick:
   if (!relic) return null;
 
   return (
-    <div className="flex h-full w-full items-start justify-center overflow-y-auto bg-[#05050f]/90 p-3 backdrop-blur-md sm:items-center">
+    <div className="flow-shell flex h-full w-full items-start justify-center overflow-y-auto bg-[#05050f]/90 p-3 backdrop-blur-md">
       <div className="w-full max-w-3xl">
         <div className="anim-in mb-3 text-center">
           <p className="font-display text-[11px] tracking-[0.5em] text-amber-300 uppercase anim-glow">Artifact Chamber</p>
@@ -567,136 +508,85 @@ export function WeaponSelectScreen({ coreId, onPick, onBack }: { coreId: string;
   const core = CORE_MAP[coreId] ?? CORES[0];
   const [sel, setSel] = useState(core.recommendedWeapons[0] ?? WEAPONS[0].id);
   const wp = WEAPONS.find((w) => w.id === sel)!;
+  const synergy = coreWeaponSynergy(core.id, wp.id);
+  const synergyMeta = SYNERGY_META[synergy];
   return (
-    <div className="flex h-full w-full items-start justify-center overflow-y-auto bg-[#05050f]/85 p-3 backdrop-blur-sm sm:items-center">
-      <div className="w-full max-w-3xl">
-        <div className="anim-in mb-3 text-center">
-          <p className="font-display text-[11px] tracking-[0.5em] text-fuchsia-300/80 uppercase">Equip Your Weapon</p>
-          <h2 className="font-display text-3xl font-black tracking-widest text-white sm:text-4xl">选择武器</h2>
-          <p className="mt-1 text-xs text-slate-400">武器改变你的攻击模式与位移性能。近战具备高额伤害与子弹反弹机制。</p>
-        </div>
-
-        <div className="grid grid-cols-4 gap-1.5 sm:gap-2">
-          {WEAPONS.map((w) => {
-            const active = w.id === sel;
-            return (
-              <button
-                key={w.id}
-                onClick={() => { sfx.click(); setSel(w.id); }}
-                className={`relative flex flex-col items-center rounded-xl border-2 px-1 py-3 transition active:scale-95 ${
-                  active ? 'bg-white/10' : 'border-white/10 bg-black/30 hover:border-white/25'
-                }`}
-                style={active ? { borderColor: w.color, boxShadow: `0 0 22px -6px ${w.color}` } : undefined}
-              >
-                <span className="text-3xl leading-none" style={{ color: w.color, textShadow: `0 0 14px ${w.color}` }}>{w.icon}</span>
-                <span className={`font-display mt-2 text-xs font-bold ${active ? 'text-white' : 'text-slate-400'}`}>{w.name}</span>
-                {(() => {
-                  const lv = coreWeaponSynergy(core.id, w.id);
-                  const meta = SYNERGY_META[lv];
-                  return (
-                    <span
-                      className="font-display mt-1 rounded-full border px-1.5 py-0.5 text-[8px] font-bold tracking-wider"
-                      style={{ borderColor: meta.color + '55', color: meta.color, background: meta.color + '18' }}
-                    >
-                      {lv === 'synced' ? '★同频' : meta.label}
-                    </span>
-                  );
-                })()}
-              </button>
-            );
-          })}
-        </div>
-
-        <div
-          key={wp.id}
-          className="anim-pop mt-3 overflow-hidden rounded-2xl border-2 bg-[#0b0b1e]/95 p-4 sm:p-5"
-          style={{ borderColor: wp.color + '66' }}
-        >
-          <div className="flex items-start gap-3">
-            <div
-              className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl text-3xl"
-              style={{ background: wp.color + '22', color: wp.color, boxShadow: `inset 0 0 20px ${wp.color}44` }}
-            >
-              {wp.icon}
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="font-display text-xl font-black text-white">{wp.name}</div>
-              <div className="font-display text-[10px] tracking-[0.3em] uppercase" style={{ color: wp.color }}>{wp.styleDesc}</div>
-              <div className="mt-0.5 text-sm text-slate-300">{wp.desc}</div>
-            </div>
-          </div>
-
-          <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
-            <div className="rounded-lg border border-white/10 bg-white/5 px-2 py-1.5 text-center">
-              <div className="text-[10px] text-slate-500 uppercase">基础伤害</div>
-              <div className="font-display text-lg font-black text-white">{wp.baseDmg}</div>
-            </div>
-            <div className="rounded-lg border border-white/10 bg-white/5 px-2 py-1.5 text-center">
-              <div className="text-[10px] text-slate-500 uppercase">基础射速</div>
-              <div className="font-display text-lg font-black text-white">{wp.fireRate}/s</div>
-            </div>
-            <div className="rounded-lg border border-white/10 bg-white/5 px-2 py-1.5 text-center">
-              <div className="text-[10px] text-slate-500 uppercase">冲刺冷却</div>
-              <div className="font-display text-lg font-black text-white">{wp.dashCd}s</div>
-            </div>
-            <div className="rounded-lg border border-white/10 bg-white/5 px-2 py-1.5 text-center">
-              <div className="text-[10px] text-slate-500 uppercase">冲刺距离</div>
-              <div className="font-display text-lg font-black text-white">{wp.dashDist}px</div>
-            </div>
-          </div>
-
-          <div className="mt-3 space-y-1 text-xs">
-            {(() => {
-              const lv = coreWeaponSynergy(core.id, wp.id);
-              const meta = SYNERGY_META[lv];
+    <div className="selection-shell flex h-full w-full items-start justify-center overflow-y-auto bg-[#041016]/90 p-4 backdrop-blur-sm">
+      <Panel className="selection-panel anim-in grid w-full max-w-5xl gap-0 md:grid-cols-[280px_1fr]">
+        <aside className="selection-aside border-b border-[#86a6a8]/18 p-4 md:border-r md:border-b-0 md:p-6">
+          <p className="hud-label">02 / 装备</p>
+          <h2 className="font-display mt-1 text-2xl font-black tracking-[0.12em] text-[#dff7ef] md:mt-2 md:text-3xl">选择武器</h2>
+          <p className="selection-description mt-1 text-[11px] leading-5 text-[#607e80] md:mt-2 md:text-xs">决定攻击距离与战斗节奏。</p>
+          <div className="selection-rail weapon-rail mt-3 grid grid-cols-4 gap-1.5 md:mt-5 md:grid-cols-1 md:gap-2">
+            {WEAPONS.map((w) => {
+              const active = w.id === sel;
+              const meta = SYNERGY_META[coreWeaponSynergy(core.id, w.id)];
               return (
-                <div className="rounded-lg border px-3 py-2" style={{ borderColor: meta.color + '55', background: meta.color + '12' }}>
-                  <div className="mb-1 flex items-center gap-2">
-                    <span className="font-display rounded px-1.5 py-0.5 text-[10px] font-black tracking-wider" style={{ color: '#0a0a1f', background: meta.color }}>
-                      {meta.label}协同
-                    </span>
-                    <span className="font-display text-[10px]" style={{ color: meta.color }}>{meta.desc}</span>
-                  </div>
-                  <div className="text-slate-300"><span className="font-bold">与「{core.name}」：</span>{core.pairing[wp.id]}</div>
-                </div>
+                <button
+                  key={w.id}
+                  title={w.name}
+                  onClick={() => { sfx.click(); setSel(w.id); }}
+                  className={`selection-option flex flex-col items-center justify-center gap-1 border p-1.5 text-center transition active:scale-[.98] md:flex-row md:justify-start md:gap-3 md:p-2 md:text-left ${active ? 'border-[#5cf0c2]/70 bg-[#5cf0c2]/8' : 'border-[#86a6a8]/14 bg-black/10 hover:border-[#86a6a8]/35'}`}
+                >
+                  <WeaponGlyph kind={w.kind} color={active ? '#5cf0c2' : '#607e80'} className="h-10 w-10 shrink-0 md:h-12 md:w-12" />
+                  <span className="selection-option-label hidden min-w-0 md:block">
+                    <span className={`font-display block truncate text-xs font-bold ${active ? 'text-[#dff7ef]' : 'text-[#86a6a8]'}`}>{w.name}</span>
+                    <span className="font-display mt-1 block text-[8px] font-bold tracking-[.12em]" style={{ color: meta.color }}>{meta.label}</span>
+                  </span>
+                </button>
               );
-            })()}
-            <div className="rounded-lg border border-white/10 bg-white/5 px-3 py-2">
-              <div className="mb-1 font-display text-[10px] tracking-[0.24em] text-slate-500 uppercase">核心特性</div>
-              <ul className="space-y-0.5">
-                {wp.traits.map((t) => (
-                  <li key={t} className="flex items-start gap-1.5 text-slate-300">
-                    <span style={{ color: wp.color }}>▸</span>
-                    <span>{t}</span>
-                  </li>
-                ))}
+            })}
+          </div>
+        </aside>
+
+        <section key={wp.id} className="selection-detail anim-pop flex min-h-0 flex-col p-4 md:min-h-[540px] md:p-8">
+          <div className="flex items-start gap-4 md:gap-5">
+            <WeaponGlyph kind={wp.kind} color={wp.color} className="h-16 w-16 shrink-0 md:h-28 md:w-28" />
+            <div className="min-w-0 flex-1">
+              <p className="hud-label">{wp.styleDesc}</p>
+              <h3 className="font-display mt-1 text-2xl font-black text-[#dff7ef] md:mt-2 md:text-3xl">{wp.name}</h3>
+              <p className="mt-1 max-w-2xl text-xs leading-5 text-[#a9c3c1] md:mt-3 md:text-sm md:leading-6">{wp.desc}</p>
+            </div>
+          </div>
+
+          <div className="weapon-stats mt-4 grid grid-cols-4 border-y border-[#86a6a8]/16 py-2 md:mt-6 md:py-3">
+            {[
+              ['伤害', wp.baseDmg],
+              ['频率', `${wp.fireRate}/s`],
+              ['冲刺冷却', `${wp.dashCd}s`],
+              ['冲刺距离', wp.dashDist],
+            ].map(([label, value]) => (
+              <div key={label} className="border-r border-[#86a6a8]/12 px-2 text-center last:border-r-0">
+                <p className="hud-label">{label}</p>
+                <p className="font-display mt-1 text-sm font-black text-[#dff7ef] md:text-lg">{value}</p>
+              </div>
+            ))}
+          </div>
+
+          <div className="weapon-analysis mt-4 grid gap-2 md:mt-5 md:grid-cols-[1fr_1.2fr] md:gap-3">
+            <div className="selection-desktop-only hidden border border-[#86a6a8]/16 bg-white/[.025] p-4 md:block">
+              <p className="hud-label">战斗特性</p>
+              <ul className="mt-3 space-y-2 text-xs leading-5 text-[#a9c3c1]">
+                {wp.traits.map((trait) => <li key={trait} className="flex gap-2"><span style={{ color: wp.color }}>／</span><span>{trait}</span></li>)}
               </ul>
             </div>
-            {wp.kind === 'melee' && (
-              <div className="rounded-lg border border-emerald-300/20 bg-emerald-400/5 px-3 py-2 text-emerald-300">
-                ⭐ <span className="font-bold">操作提示：</span>自动挥砍会在「敌人 / 敌弹 / 爆炸桶 / 塔柱」进入范围时触发；也可按 <span className="font-bold">J</span> 键（手机点攻击键）主动挥砍格挡。
+            <div className="border p-3 md:p-4" style={{ borderColor: synergyMeta.color + '55', background: synergyMeta.color + '0d' }}>
+              <div className="flex items-center gap-2">
+                <span className="font-display border px-2 py-1 text-[9px] font-black tracking-wider" style={{ borderColor: synergyMeta.color + '66', color: synergyMeta.color }}>{synergyMeta.label}协同</span>
+                <span className="font-display text-[9px] tracking-wider" style={{ color: synergyMeta.color }}>{synergyMeta.desc}</span>
               </div>
-            )}
-            {wp.kind === 'laser' && (
-              <div className="rounded-lg border border-violet-300/25 bg-violet-400/5 px-3 py-2 text-violet-200">
-                ⭐ <span className="font-bold">节奏提示：</span>蓄力 → 持续光束 → 后摇。光束期间移速大幅下降，需要提前用身体对准敌群，是四把武器里风险最高、上限也最高的一把。
-              </div>
-            )}
-            {(wp.kind === 'shotgun' || wp.kind === 'rifle') && (
-              <div className="rounded-lg border border-cyan-300/20 bg-cyan-400/5 px-3 py-2 text-cyan-300">
-                ⭐ <span className="font-bold">远程专属：</span>安全的远程输出，冲刺距离更长但冷却较长，冲刺默认无伤害（相位斩击可激活）。
-              </div>
-            )}
+              <p className="mt-2 text-[11px] leading-5 text-[#a9c3c1] md:mt-3 md:text-xs"><span className="font-bold text-[#dff7ef]">与「{core.name}」：</span>{core.pairing[wp.id]}</p>
+              {wp.kind === 'melee' && <p className="mt-3 border-l-2 border-[#5cf0c2] pl-3 text-xs leading-5 text-[#9df7dc]">实体光刃具备三段刀轨；按 J 可主动挥砍、格挡并反射敌弹。</p>}
+              {wp.kind === 'laser' && <p className="mt-3 border-l-2 pl-3 text-xs leading-5 text-[#a9c3c1]" style={{ borderColor: wp.color }}>蓄力 → 持续光束 → 后摇。开火期间大幅减速。</p>}
+            </div>
           </div>
-        </div>
 
-        <div className="mt-3 flex gap-2">
-          <NeonButton onClick={() => onPick(wp.id)} className="flex-1">
-            ▶ 装备武器出击
-          </NeonButton>
-          <NeonButton variant="ghost" onClick={onBack}>上一步</NeonButton>
-        </div>
-      </div>
+          <div className="mt-4 flex gap-2 md:mt-auto md:pt-6">
+            <NeonButton onClick={() => onPick(wp.id)} className="flex-1">装备并出击 →</NeonButton>
+            <NeonButton variant="ghost" onClick={onBack}>上一步</NeonButton>
+          </div>
+        </section>
+      </Panel>
     </div>
   );
 }
@@ -727,7 +617,7 @@ export function UpgradeScreen({
   onPick: (id: string) => void;
 }) {
   return (
-    <div className="flex h-full w-full items-start justify-center overflow-y-auto bg-[#05050f]/70 p-3 backdrop-blur-sm sm:items-center">
+    <div className="flow-shell flex h-full w-full items-start justify-center overflow-y-auto bg-[#05050f]/70 p-3 backdrop-blur-sm">
       <div className="w-full max-w-3xl">
         <div className="anim-in mb-4 text-center">
           <p className="font-display text-2xl font-black tracking-widest text-emerald-300 drop-shadow-[0_0_20px_rgba(74,222,128,0.6)]">
@@ -922,7 +812,7 @@ export function GameOverScreen({
   const waveRef = useRef(result.wave);
   waveRef.current = result.wave;
   return (
-    <div className="flex h-full w-full items-start justify-center overflow-y-auto bg-[#12000a]/70 p-3 backdrop-blur-sm sm:items-center">
+    <div className="flow-shell flex h-full w-full items-start justify-center overflow-y-auto bg-[#12000a]/70 p-3 backdrop-blur-sm">
       <Panel className="anim-in w-full max-w-md border-rose-400/30 p-6 shadow-[0_0_70px_-10px_rgba(255,46,99,0.5)]">
         <h2 className="font-display anim-shake text-center text-4xl font-black tracking-[0.25em] text-rose-400 uppercase drop-shadow-[0_0_20px_rgba(255,46,99,0.7)]">
           信号中断

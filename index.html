@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-    <meta name="theme-color" content="#0a0a1f" />
+    <meta name="theme-color" content="#041016" />
     <meta name="description" content="霓虹深渊 · 肉鸽闯关2D动作游戏。手机电脑都能玩，打开即战。" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -18,12 +18,6 @@
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' fill='%230a0a1f'/%3E%3Cpath d='M256 104 L392 400 L256 336 L120 400 Z' fill='%237ef9e0'/%3E%3Ccircle cx='256' cy='300' r='26' fill='%2305050f'/%3E%3C/svg%3E"
     />
     <title>霓虹深渊 · NEON ABYSS ROGUE</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@500;600;700&family=Noto+Sans+SC:wght@400;700;900&display=swap"
-      rel="stylesheet"
-    />
     <style>
       /* 首屏加载动画：在游戏脚本准备好之前显示，避免白屏 */
       #boot {
@@ -34,17 +28,17 @@
         align-items: center;
         justify-content: center;
         gap: 18px;
-        background: #05050f;
-        color: #7ef9e0;
-        font-family: "Rajdhani", "Noto Sans SC", system-ui, sans-serif;
+        background: #041016;
+        color: #5cf0c2;
+        font-family: "Bahnschrift Condensed", "Microsoft YaHei UI", system-ui, sans-serif;
         z-index: 9999;
         transition: opacity 0.45s ease;
       }
       #boot.hide { opacity: 0; pointer-events: none; }
       #boot .ring {
         width: 54px; height: 54px;
-        border: 3px solid rgba(126, 249, 224, 0.18);
-        border-top-color: #7ef9e0;
+        border: 2px solid rgba(92, 240, 194, 0.15);
+        border-top-color: #5cf0c2;
         border-radius: 50%;
         animation: bootspin 0.9s linear infinite;
       }
@@ -84,8 +78,8 @@
           scope: '.',
           display: 'standalone',
           orientation: 'any',
-          background_color: '#05050f',
-          theme_color: '#0a0a1f',
+          background_color: '#041016',
+          theme_color: '#041016',
           lang: 'zh-CN',
           categories: ['games'],
           icons: [

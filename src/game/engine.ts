@@ -533,9 +533,12 @@ export class Game {
   private weapon: Weapon = WEAPON_MAP.plasma_blade;
   private synergy: SynergyLevel = 'neutral';
   private resonance = 0;
-  // Melee attack animation parameters
-  private swingProgress = 0; // 0..1 (progress of swipe animation)
-  private swingSide = 1;      // 1 or -1 (alternate swipe directions left/right)
+  // Melee attack animation parameters.  The hit shape stays mathematical,
+  // while this state describes the blade players actually see.
+  private swingProgress = 0; // 1 -> 0 during the recovery window
+  private swingSide = 1;     // -1 left, 1 right, 0 full spin
+  private swingStep = 0;
+  private swingAngleOffset = 0;
   private tier: 1 | 2 | 3 = 1;
   /** singularity black holes */
   private singularities: { x: number; y: number; t: number; life: number; r: number }[] = [];
@@ -744,6 +747,8 @@ export class Game {
     this.tier = 1;
     this.swingProgress = 0;
     this.swingSide = 1;
+    this.swingStep = 0;
+    this.swingAngleOffset = 0;
     this.singularities = [];
     this.zones = [];
     this.stormTime = 0;
@@ -1739,7 +1744,9 @@ export class Game {
       const arc = s.meleeSpread ? TAU : 2.0;
       const baseAngle = this.facing + sw.angleOffset;
       this.swingProgress = Math.max(this.swingProgress, 0.75);
-      this.swingSide = -this.swingSide;
+      this.swingSide = this.swingSide === 0 ? 1 : -this.swingSide;
+      this.swingStep = 1;
+      this.swingAngleOffset = sw.angleOffset;
       sfx.slash(2);
 
       for (const e of [...this.enemies]) {
@@ -2301,6 +2308,8 @@ export class Game {
       this.meleeResetTimer = 1.3;
       this.swingProgress = 1.0;
       this.swingSide = step === 0 ? -1 : step === 1 ? 1 : 0; // 0 for full spin!
+      this.swingStep = step;
+      this.swingAngleOffset = 0;
       this.recoil = step === 2 ? 7 : 4;
 
       // Multi-strike: queue follow-up swings that land shortly after the main one.
@@ -4511,9 +4520,9 @@ export class Game {
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
 
     const g = ctx.createLinearGradient(0, 0, 0, H);
-    g.addColorStop(0, '#0a0a1f');
-    g.addColorStop(0.55, '#0d0b25');
-    g.addColorStop(1, '#140b22');
+    g.addColorStop(0, '#041016');
+    g.addColorStop(0.58, '#071a22');
+    g.addColorStop(1, '#0b242b');
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, W, H);
 
@@ -4577,17 +4586,16 @@ export class Game {
     // far stars
     for (const s of this.starsFar) {
       const y = (s.y + this.bgOffset * s.s * 0.008) % H;
-      ctx.fillStyle = `rgba(140,170,255,${s.a})`;
+      ctx.fillStyle = `rgba(157,213,206,${s.a * 0.5})`;
       ctx.fillRect(s.x, y, s.r, s.r);
     }
     // near stars
     for (const s of this.stars) {
       const y = (s.y + this.bgOffset * s.s * 0.02) % H;
-      ctx.fillStyle = `rgba(160,200,255,${s.a * (0.5 + 0.5 * Math.sin(this.ambientT * 2 + s.x))})`;
+      ctx.fillStyle = `rgba(185,222,216,${s.a * 0.42 * (0.65 + 0.35 * Math.sin(this.ambientT * 2 + s.x))})`;
       ctx.fillRect(s.x, y, s.r, s.r);
     }
-    // drifting wireframe shapes
-    ctx.lineWidth = 1.5;
+    // Keep the simulation backdrop quiet; motion and brightness belong to combat.
     for (const sh of this.shapes) {
       sh.rot += sh.spin * dt;
       sh.y += sh.vy * dt;
@@ -4595,36 +4603,13 @@ export class Game {
         sh.y = -sh.r;
         sh.x = Math.random() * W;
       }
-      ctx.save();
-      ctx.translate(sh.x, sh.y);
-      ctx.rotate(sh.rot);
-      ctx.strokeStyle = this.hexA(sh.color, 0.09);
-      ctx.beginPath();
-      for (let i = 0; i < sh.sides; i++) {
-        const a = (i / sh.sides) * TAU;
-        const x = Math.cos(a) * sh.r;
-        const y = Math.sin(a) * sh.r;
-        i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-      }
-      ctx.closePath();
-      ctx.stroke();
-      ctx.restore();
     }
-    // energy sweep
-    const phase = (this.ambientT * 0.07) % 1;
-    const bx = -300 + (W + 600) * phase;
-    const sweep = ctx.createLinearGradient(bx - 150, 0, bx + 150, 0);
-    sweep.addColorStop(0, 'rgba(126,249,224,0)');
-    sweep.addColorStop(0.5, 'rgba(126,249,224,0.05)');
-    sweep.addColorStop(1, 'rgba(126,249,224,0)');
-    ctx.fillStyle = sweep;
-    ctx.fillRect(bx - 150, 0, 300, H);
 
     // grid
     const cell = 64;
     const off = (this.bgOffset * 0.35) % cell;
     ctx.lineWidth = 1;
-    ctx.strokeStyle = 'rgba(90,120,255,0.09)';
+    ctx.strokeStyle = 'rgba(92,240,194,0.045)';
     ctx.beginPath();
     for (let x = -off; x < W + cell; x += cell) {
       ctx.moveTo(x, 0);
@@ -4637,13 +4622,10 @@ export class Game {
     ctx.stroke();
 
     // arena border
-    const pulse = 0.35 + Math.sin(this.ambientT * 2) * 0.12;
-    ctx.strokeStyle = `rgba(126,249,224,${pulse})`;
-    ctx.lineWidth = 2;
-    ctx.shadowColor = '#7ef9e0';
-    ctx.shadowBlur = 18;
+    const pulse = 0.14 + Math.sin(this.ambientT * 1.2) * 0.025;
+    ctx.strokeStyle = `rgba(92,240,194,${pulse})`;
+    ctx.lineWidth = 1;
     ctx.strokeRect(6, 6, W - 12, H - 12);
-    ctx.shadowBlur = 0;
   }
 
   private drawLaser(ctx: CanvasRenderingContext2D) {
@@ -5105,22 +5087,7 @@ export class Game {
       }
     }
 
-    // Sword swipe crescent arc
-    if (this.swingProgress > 0) {
-      const p = this.swingProgress;
-      const slashRadius = (82 + s.bulletR * 2.8) * s.meleeReach;
-      const startAngle = this.facing - (1.2 * this.swingSide) * p;
-      const endAngle = this.facing + (1.2 * this.swingSide) * p;
-      ctx.save();
-      ctx.strokeStyle = `rgba(52,211,153,${p * 0.85})`;
-      ctx.lineWidth = 5 * p + 1;
-      ctx.shadowColor = '#34d399';
-      ctx.shadowBlur = 14 * p;
-      ctx.beginPath();
-      ctx.arc(this.px, this.py, slashRadius * 0.82, Math.min(startAngle, endAngle), Math.max(startAngle, endAngle));
-      ctx.stroke();
-      ctx.restore();
-    }
+    if (this.weapon.kind === 'melee') this.drawMeleeWeapon(ctx);
 
     // Nanite Shield forcefield bubble
     if (this.shieldLayer) {
@@ -5166,6 +5133,120 @@ export class Game {
       ctx.arc(this.px, this.py, this.pr + 8, 0, TAU);
       ctx.stroke();
     }
+  }
+
+  /**
+   * Draw a readable weapon and its motion, not the collision sector.  The broad
+   * translucent shape is intentionally avoided: danger sectors belong to
+   * enemies, while the player blade is communicated by silhouette and edge.
+   */
+  private drawMeleeWeapon(ctx: CanvasRenderingContext2D) {
+    const s = this.stats;
+    const recovering = this.swingProgress > 0;
+    const life = clamp(this.swingProgress, 0, 1);
+    const travel = recovering ? 1 - life : 0;
+    const heavy = recovering && this.swingStep === 2;
+    const radius = (82 + s.bulletR * 2.8) * s.meleeReach * (heavy ? 1.2 : 1);
+    const baseFacing = this.facing + this.swingAngleOffset;
+    const sweep = !recovering
+      ? 0.14
+      : heavy
+        ? -Math.PI * 0.72 + travel * TAU * 1.08
+        : this.swingSide * (-1.08 + travel * 2.16);
+    const bladeAngle = baseFacing + sweep;
+    const hand = this.pr + 4;
+    const bladeLength = clamp(radius * 0.7, 54, 104);
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // Directional after-image: a narrow ribbon with a bright cutting edge.
+    if (recovering) {
+      ctx.save();
+      ctx.translate(this.px, this.py);
+      ctx.rotate(baseFacing);
+      const arcSpan = heavy ? Math.min(TAU * 0.92, 0.45 + travel * TAU) : 0.64 + travel * 1.5;
+      const centre = heavy ? sweep - arcSpan * 0.36 : sweep - this.swingSide * arcSpan * 0.52;
+      const start = centre - arcSpan / 2;
+      const end = centre + arcSpan / 2;
+      const fade = Math.pow(life, 0.72);
+
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.strokeStyle = `rgba(92,240,194,${0.12 * fade})`;
+      ctx.lineWidth = 24 * fade + 3;
+      ctx.shadowColor = '#5cf0c2';
+      ctx.shadowBlur = 18 * fade;
+      ctx.beginPath();
+      ctx.arc(0, 0, radius * 0.76, start, end);
+      ctx.stroke();
+
+      ctx.strokeStyle = `rgba(206,255,238,${0.76 * fade})`;
+      ctx.lineWidth = 2.2 + 3.4 * fade;
+      ctx.shadowBlur = 8 * fade;
+      ctx.beginPath();
+      ctx.arc(0, 0, radius * 0.79, start, end);
+      ctx.stroke();
+
+      // A second offset edge makes the slash read as a blade trail, not a wire arc.
+      ctx.strokeStyle = `rgba(43,177,163,${0.42 * fade})`;
+      ctx.lineWidth = 1.4 + 2 * fade;
+      ctx.shadowBlur = 0;
+      ctx.beginPath();
+      ctx.arc(0, 0, radius * 0.67, start + 0.08, end - 0.08);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // The sword remains visible between attacks, giving the weapon a silhouette.
+    ctx.translate(this.px, this.py);
+    ctx.rotate(bladeAngle);
+    ctx.globalCompositeOperation = 'source-over';
+
+    // Compact grip and asymmetric guard.
+    ctx.fillStyle = '#081a21';
+    ctx.strokeStyle = '#87a9ac';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(hand - 7, -3.4, 15, 6.8, 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.strokeStyle = '#c6a968';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(hand + 5, -9);
+    ctx.lineTo(hand + 10, 0);
+    ctx.lineTo(hand + 5, 9);
+    ctx.stroke();
+
+    // Tapered plasma blade with a physical spine and a white cutting edge.
+    const root = hand + 9;
+    const tip = root + bladeLength;
+    const bladeGradient = ctx.createLinearGradient(root, 0, tip, 0);
+    bladeGradient.addColorStop(0, '#164f53');
+    bladeGradient.addColorStop(0.48, '#31b8a6');
+    bladeGradient.addColorStop(1, '#d8fff2');
+    ctx.shadowColor = '#5cf0c2';
+    ctx.shadowBlur = recovering ? 18 : 9;
+    ctx.fillStyle = bladeGradient;
+    ctx.beginPath();
+    ctx.moveTo(root, -5.5);
+    ctx.lineTo(tip - 13, -3.2);
+    ctx.lineTo(tip, 0);
+    ctx.lineTo(tip - 13, 3.2);
+    ctx.lineTo(root, 5.5);
+    ctx.lineTo(root + 8, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = '#e8fff7';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(root + 5, -3.4);
+    ctx.lineTo(tip - 10, -1.8);
+    ctx.lineTo(tip, 0);
+    ctx.stroke();
+    ctx.restore();
   }
 
   private drawEnemies(ctx: CanvasRenderingContext2D) {
@@ -5540,32 +5621,24 @@ export class Game {
   private drawHudCanvas(ctx: CanvasRenderingContext2D) {
     if (this.hp <= 0) return;
     const ratio = clamp(this.hp / this.maxHp, 0, 1);
-    const w = 132;
-    const h = 8;
+    const w = 58;
+    const h = 4;
     const x = this.px - w / 2;
-    const y = this.py + this.pr + 16;
-    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    const y = this.py + this.pr + 13;
+    ctx.fillStyle = 'rgba(4,13,18,0.72)';
     ctx.fillRect(x - 1, y - 1, w + 2, h + 2);
-    const grad = ctx.createLinearGradient(x, 0, x + w, 0);
-    grad.addColorStop(0, ratio > 0.35 ? '#7ef9e0' : '#ff5f7e');
-    grad.addColorStop(1, ratio > 0.35 ? '#4ade80' : '#ff2e63');
-    ctx.fillStyle = grad;
+    ctx.fillStyle = ratio > 0.35 ? '#5cf0c2' : '#ff6b65';
     ctx.fillRect(x, y, w * ratio, h);
-    const cd = 1 - clamp(this.dashCd / this.stats.dashCdMax, 0, 1);
-    ctx.fillStyle = 'rgba(0,0,0,0.45)';
-    ctx.fillRect(x - 1, y + h + 2, w + 2, 5);
-    ctx.fillStyle = cd >= 1 ? '#38f8d4' : 'rgba(56,248,212,0.5)';
-    ctx.fillRect(x, y + h + 3, w * cd, 3);
   }
 
   private drawJoystick(ctx: CanvasRenderingContext2D) {
-    ctx.globalAlpha = 0.35;
-    ctx.strokeStyle = '#7ef9e0';
+    ctx.globalAlpha = 0.28;
+    ctx.strokeStyle = '#5cf0c2';
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.arc(this.joyOrigin.x, this.joyOrigin.y, 58, 0, TAU);
     ctx.stroke();
-    ctx.fillStyle = 'rgba(126,249,224,0.35)';
+    ctx.fillStyle = 'rgba(92,240,194,0.3)';
     ctx.beginPath();
     ctx.arc(this.joyPos.x, this.joyPos.y, 24, 0, TAU);
     ctx.fill();

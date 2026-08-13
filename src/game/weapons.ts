@@ -23,7 +23,7 @@ export const WEAPONS: Weapon[] = [
   {
     id: 'plasma_blade',
     name: '「斩星」光能大剑',
-    desc: '三段连斩，扇形横扫。挥砍会主动格挡子弹、引爆机关，是唯一能把防守转化为进攻的武器。',
+    desc: '三段连斩，刀轨横扫。挥砍会主动格挡子弹、引爆机关，是唯一能把防守转化为进攻的武器。',
     styleDesc: '近战 · 三段连斩 · 格挡反击',
     icon: '⚔️',
     color: '#34d399',
@@ -34,7 +34,7 @@ export const WEAPONS: Weapon[] = [
     nativeDashDmg: true,
     kind: 'melee',
     range: 118,
-    traits: ['挥砍可格挡并反弹子弹', '冲刺自带穿透伤害', '扇形范围命中多目标'],
+    traits: ['挥砍可格挡并反弹子弹', '冲刺自带穿透伤害', '弧形刀轨命中多目标'],
   },
   {
     id: 'kinetic_cannon',

@@ -49,7 +49,7 @@ export const ENCHANTS: Enchant[] = [
     color: '#7dd3fc',
     desc: '命中冻结敌人 0.6 秒，期间无法移动且受到额外伤害',
     weaponDesc: {
-      melee: '每次挥砍冰冻扇形范围内所有敌人',
+      melee: '每次挥砍冰冻刀轨覆盖的所有敌人',
       shotgun: '弹丸命中冻结敌人，多枚弹丸可叠加冰冻时间',
       rifle: '子弹命中冻结敌人，穿透弹可冻一条直线',
       laser: '光束持续冻结被照射的敌人，形成冰柱',
@@ -109,7 +109,7 @@ export const ENCHANTS: Enchant[] = [
     color: '#a78bfa',
     desc: '命中敌人在其位置留下暗影旋涡 2 秒，持续吸引并伤害周围敌人',
     weaponDesc: {
-      melee: '挥砍释放扇形暗影波',
+      melee: '挥砍留下弧形暗影斩痕',
       shotgun: '弹丸命中留下暗影点',
       rifle: '子弹命中留下暗影追猎场',
       laser: '光束经过区域变成暗影切割场',
