@@ -26,6 +26,7 @@ export type EnchantId =
   | 'storm'      // 疾风
   | 'nature'     // 木灵
   | 'shadow'     // 暗影
+  | 'thunder'    // 雷霆
   | 'barrage';   // 弹幕
 
 export interface Enchant {
@@ -115,6 +116,21 @@ export const ENCHANTS: Enchant[] = [
       laser: '光束经过区域变成暗影切割场',
     },
     tags: ['aoe', 'control'],
+    max: 3,
+  },
+  {
+    id: 'thunder',
+    name: '雷霆',
+    icon: '⚡',
+    color: '#facc15',
+    desc: '命中时有概率引发连锁闪电跳向附近敌人',
+    weaponDesc: {
+      melee: '挥砍命中概率触发雷弧，在敌群间跳跃',
+      shotgun: '弹丸命中概率引雷，近距离齐射雷网密布',
+      rifle: '子弹命中概率引雷，远程点名连带旁人',
+      laser: '光束照射持续概率引雷，锁定即是雷场',
+    },
+    tags: ['tech', 'control'],
     max: 3,
   },
   {

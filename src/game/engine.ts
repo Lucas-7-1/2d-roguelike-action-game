@@ -3,9 +3,54 @@ import { CORE_MAP, coreTier, coreWeaponSynergy, SYNERGY_META, type Core, type Sy
 import { WEAPON_MAP, type Weapon } from './weapons';
 import { RELICS, RELIC_MAP, type Relic } from './relics';
 import { ENCHANTS, ENCHANT_MAP, type EnchantId } from './enchants';
+import { loadMeta, saveMeta, metaPerks, type MetaData } from './storage';
 import { sfx } from './sfx';
+import {
+  Pool, TRAIL_LEN, PARTICLE_CAP,
+  newParticle, resetParticle,
+  newFloatText, resetFloatText,
+  newBullet, resetBullet,
+  newEnemyBullet, resetEnemyBullet,
+} from './pool';
+import { SpatialGrid } from './spatial-grid';
+import { softcap, enemyHpScale, enemyDmgScale, DMG_STACK_DECAY, RATE_STACK_DECAY } from './formulas';
+import { CHARACTERS, CHARACTER_MAP, type Character } from './characters';
+import { canUnlock, supportsWeapon, talentCost, TALENT_MAP, TALENT_ROOT_ID } from './talent-graph';
+import { FEEL, MOVE, IMPACT_COOLDOWN, type FeelBeat } from './feel';
 
-export type GameState = 'menu' | 'coreselect' | 'weaponselect' | 'playing' | 'paused' | 'upgrade' | 'relicselect' | 'enchantselect' | 'victory' | 'dying' | 'gameover';
+export type GameState = 'menu' | 'characterselect' | 'coreselect' | 'weaponselect' | 'playing' | 'paused' | 'upgrade' | 'talent' | 'relicselect' | 'enchantselect' | 'victory' | 'dying' | 'gameover';
+
+/** 玩家可选画质：'auto' 由帧时自适应，'high'/'low' 手动锁定 */
+export type GfxQuality = 'auto' | 'high' | 'low';
+/** 当前生效档位（auto 下由自适应探测下调） */
+export type GfxTier = 'high' | 'medium' | 'low';
+/** 画质设置的 localStorage 键。独立于 storage.ts 的 MetaData，保证老存档兼容 */
+export const GFX_QUALITY_KEY = 'gfxQuality';
+/** glow 精灵缓存容量：按 LRU 保留最近若干项，防止 color×radius 组合无上限膨胀 */
+const GLOW_CACHE_MAX = 128;
+/** 精灵内部超采样倍数：高/中档 2x，低档 1x（屏上尺寸不变，只降精灵分辨率） */
+const SPRITE_SS_HIGH = 2;
+const SPRITE_SS_LOW = 1;
+/** 通用 glow 精灵色标（白心 + 主色 + 归零），%C% 由具体颜色展开 */
+const GLOW_STOPS: readonly [number, string][] = [
+  [0, 'rgba(255,255,255,0.85)'],
+  [0.22, 'rgba(%C%,0.9)'],
+  [1, 'rgba(%C%,0)'],
+];
+/** 玩家脚下 under-glow：常态青、作弊态金，外圈归零 */
+const UNDERGLOW_STOPS: readonly [number, string][] = [
+  [0, 'rgba(126,249,224,0.13)'],
+  [1, 'rgba(126,249,224,0)'],
+];
+const UNDERGLOW_CHEAT_STOPS: readonly [number, string][] = [
+  [0, 'rgba(255,209,102,0.16)'],
+  [1, 'rgba(126,249,224,0)'],
+];
+/** aura 光圈：内 40% 透明、外缘最亮；透明度由 globalAlpha 逐帧调制 */
+const AURA_STOPS: readonly [number, string][] = [
+  [0, 'rgba(74,222,128,0)'],
+  [1, 'rgba(74,222,128,1)'],
+];
 
 export interface Hud {
   hp: number;
@@ -16,6 +61,7 @@ export interface Hud {
   comboTimer: number;
   dashReady: number;
   enemiesLeft: number;
+  waveEnemyTotal: number;
   time: number;
   level: number;
   overdrive: number;
@@ -30,6 +76,9 @@ export interface Hud {
   rerollCost: number;
   synergies: string[];
   parryChain: number;
+  characterId: string;
+  /** 天赋星盘当前可用点数 */
+  talentPoints: number;
   coreId: string;
   coreName: string;
   coreIcon: string;
@@ -41,7 +90,7 @@ export interface Hud {
   weaponName: string;
   weaponIcon: string;
   weaponColor: string;
-  weaponKind: string;
+  weaponKind: Weapon['kind'];
   relics: string[];
   bossHp: number;
   bossMaxHp: number;
@@ -64,6 +113,14 @@ export interface GameOverResult {
   kills: number;
   cheated: boolean;
   synergies: string[];
+  /** 本局已解锁的 root 路线名 */
+  paths: string[];
+  relics: string[];
+  enchantLevels: Record<string, number>;
+  gold: number;
+  deathCause: string;
+  /** 本局点亮的天赋星盘节点 id */
+  unlockedTalents: string[];
 }
 
 export interface ShopOffer {
@@ -75,17 +132,19 @@ export interface ShopOffer {
   color: string;
   kind: 'stat' | 'skill' | 'status' | 'risk';
   sold?: boolean;
+  /** stat 类商品的"当前 → 购后"数值预览 */
+  preview?: string;
 }
 
 type WaveMode = 'standard' | 'swarm' | 'rush' | 'arsenal' | 'elite' | 'boss';
 type ChallengeKind = 'nohit' | 'speed' | 'combo';
 
-interface Vec {
+export interface Vec {
   x: number;
   y: number;
 }
 
-interface Particle {
+export interface Particle {
   x: number;
   y: number;
   vx: number;
@@ -94,23 +153,32 @@ interface Particle {
   maxLife: number;
   size: number;
   color: string;
-  kind: 'spark' | 'ring' | 'smoke' | 'shard';
+  /**
+   * spark 圆点 / ring 扩散细环 / smoke 膨胀雾团 / shard 旋转碎条 /
+   * shockwave 冲击波（lineWidth 渐粗、纯描边、不用 shadowBlur）/
+   * impact 方向性碎片（沿速度方向拉伸的亮条）
+   */
+  kind: 'spark' | 'ring' | 'smoke' | 'shard' | 'shockwave' | 'impact';
   drag: number;
   rot: number;
   spin: number;
 }
 
-interface FloatText {
+export interface FloatText {
   x: number;
   y: number;
   vy: number;
   life: number;
+  /** 生成时的 life，供渲染层派生 spawn scale pop */
+  maxLife: number;
+  /** 每秒下坠加速度；0 表示沿用阻尼上浮（大字公告） */
+  gravity: number;
   text: string;
   color: string;
   size: number;
 }
 
-interface Bullet {
+export interface Bullet {
   x: number;
   y: number;
   vx: number;
@@ -121,13 +189,18 @@ interface Bullet {
   crit: boolean;
   life: number;
   hit: Set<number>;
+  /** 定长环形缓冲（TRAIL_LEN），配合 trailHead/trailLen 读写 */
   trail: Vec[];
+  trailHead: number;
+  trailLen: number;
   bounce: number;
+  /** 弹幕附魔生成的额外弹丸使用专属轨迹色 */
+  trailColor?: string;
   /** remaining homing fuel in seconds; 0 = flies straight */
   fuel?: number;
 }
 
-interface EnemyBullet {
+export interface EnemyBullet {
   x: number;
   y: number;
   vx: number;
@@ -136,11 +209,13 @@ interface EnemyBullet {
   dmg: number;
   life: number;
   color: string;
+  source?: string;
 }
 
 type EnemyKind =
   | 'grunt' | 'runner' | 'shooter' | 'tank' | 'bomber' | 'boss'
-  | 'shielder' | 'splitter' | 'sniper' | 'healer';
+  | 'shielder' | 'splitter' | 'sniper' | 'healer'
+  | 'charger' | 'nest';
 
 interface Enemy {
   id: number;
@@ -157,6 +232,8 @@ interface Enemy {
   score: number;
   color: string;
   flash: number;
+  hitScale: number;
+  impactAt: number;
   slow: number;
   spawnDelay: number;
   fireTimer: number;
@@ -182,6 +259,14 @@ interface Enemy {
   timeStop: number;
   /** 死亡标记，防并发逻辑中重复击杀 */
   dead?: boolean;
+  /** 孵化巢子体归属：巢的 id，用于统计同屏子体上限 */
+  parentId?: number;
+  /** 包抄方向与目标环参数，生成时固定，避免每帧左右横跳 */
+  flankSide: -1 | 1;
+  flankAngle: number;
+  flankRange: number;
+  /** 远程单位的安全距离滞回状态 */
+  rangeHold: boolean;
 }
 
 interface Pickup {
@@ -251,6 +336,8 @@ interface Callbacks {
   onUpgrades: (u: Upgrade[], shop: ShopOffer[]) => void;
   onRelicOffers: (r: Relic[]) => void;
   onGameOver: (r: GameOverResult) => void;
+  /** 进入天赋星盘界面 */
+  onTalent?: () => void;
 }
 
 const TAU = Math.PI * 2;
@@ -271,6 +358,15 @@ const ENEMY_COLORS: Record<EnemyKind, string> = {
   splitter: '#a3e635',
   sniper: '#f472b6',
   healer: '#34d399',
+  charger: '#fbbf24',
+  nest: '#22d3ee',
+};
+
+/** 敌人中文名，用于死亡结算的"死于…"来源展示；Boss 使用 hud.bossName 的每局随机名 */
+const ENEMY_NAMES: Record<EnemyKind, string> = {
+  grunt: '突击兵', runner: '疾行者', shooter: '射手', tank: '重装',
+  bomber: '爆破手', boss: '深渊领主', shielder: '盾卫', splitter: '分裂体',
+  sniper: '狙击手', healer: '治愈者', charger: '冲锋者', nest: '虫巢',
 };
 
 export class Game {
@@ -291,6 +387,7 @@ export class Game {
     comboTimer: 0,
     dashReady: 1,
     enemiesLeft: 0,
+    waveEnemyTotal: 0,
     time: 0,
     level: 1,
     overdrive: 0,
@@ -305,6 +402,8 @@ export class Game {
     rerollCost: 25,
     synergies: [],
     parryChain: 0,
+    characterId: 'blade',
+    talentPoints: 0,
     coreId: 'bulletstorm',
     coreName: '',
     coreIcon: '',
@@ -432,6 +531,7 @@ export class Game {
     enchStorm: 0,
     enchNature: 0,
     enchShadow: 0,
+    enchThunder: 0,
     enchBarrage: 0,
   };
   /** Currently owned enchants (id → level), used by draft + HUD */
@@ -447,6 +547,13 @@ export class Game {
   private enemies: Enemy[] = [];
   private particles: Particle[] = [];
   private texts: FloatText[] = [];
+  private lightningArcs: { x1: number; y1: number; x2: number; y2: number; life: number }[] = [];
+  // object pools & spatial index
+  private particlePool = new Pool<Particle>(newParticle);
+  private floatPool = new Pool<FloatText>(newFloatText);
+  private bulletPool = new Pool<Bullet>(newBullet);
+  private ebulletPool = new Pool<EnemyBullet>(newEnemyBullet);
+  private grid = new SpatialGrid<Enemy>();
   private pickups: Pickup[] = [];
   private barrels: PropBarrel[] = [];
   private pylons: PropPylon[] = [];
@@ -493,6 +600,10 @@ export class Game {
   private waveMode: WaveMode = 'standard';
   private waveModeLabel = '常规入侵';
   private eliteBudget = 0;
+  /** 已吃到的伤害类乘法加成层数，用于逐层递减（0.85^n） */
+  private dmgStacks = 0;
+  /** 已吃到的攻速类乘法加成层数，用于逐层递减（0.85^n） */
+  private rateStacks = 0;
   private waveHpMul = 1;
   private waveStartTime = 0;
   private waveHit = false;
@@ -507,8 +618,25 @@ export class Game {
   private challengeSettled = false;
   private rerolls = 2;
   private rerollCount = 0;
+  /** 幸运骰核：本波是否已用掉免费重抽 */
+  private freeRerollUsed = false;
+  /** 局外成长档案（localStorage 持久化） */
+  private meta: MetaData = loadMeta();
+  /** 本局战绩是否已计入档案，防止重复累计 */
+  private metaCommitted = false;
+  /** 棱镜残片反弹的下一次就绪时刻（elapsed 秒） */
+  private mirrorReadyAt = 0;
+  /** 新遗物运行时状态：数值护盾、双 Buff 计时、攻击计数与敌人标记/减速 */
+  private relicShield = 0;
+  private relicBuffs = { timeCrystal: 0, bloodRune: 0 };
+  private echoAttackCount = 0;
+  private relicEnemyEffects = new Map<number, { marked: boolean; slow: number; orbitCd: number }>();
   private shopOffers: ShopOffer[] = [];
   private draftOffers: Upgrade[] = [];
+  /** 波间奖励改为天赋星盘加点：这里是未消耗的点数 */
+  private talentPoints = 0;
+  /** 本局已点亮的星盘节点 */
+  private unlockedTalents = new Set<string>();
   // hazard & perfect
   private hazard: { x:number; y:number; r:number; active:number } | null = null;
   private hazardTick = 0;
@@ -523,12 +651,17 @@ export class Game {
   private shakeX = 0;
   private shakeY = 0;
   private hitStop = 0;
+  private impactCooldown = 0;
   private timeScale = 1;
   private timeScaleRecovery = 2.2;
+  /** 最近一次命中的"玩家 → 敌人"方向，震屏沿这个方向偏置，让打击有推力感 */
+  private lastHitAngle = 0;
   private parryChain = 0;
   private parryChainTimer = 0;
 
   // ---- core system ----
+  /** 本局所选角色 id，决定绑定核心与起始属性偏移 */
+  private characterId = 'blade';
   private core: Core = CORE_MAP.bulletstorm;
   private weapon: Weapon = WEAPON_MAP.plasma_blade;
   private synergy: SynergyLevel = 'neutral';
@@ -543,7 +676,7 @@ export class Game {
   /** singularity black holes */
   private singularities: { x: number; y: number; t: number; life: number; r: number }[] = [];
   /** lingering burn / rift / blood zones */
-  private zones: { x: number; y: number; r: number; life: number; maxLife: number; dps: number; color: string; slow: number }[] = [];
+  private zones: { x: number; y: number; r: number; life: number; maxLife: number; dps: number; color: string; slow: number; slowMul?: number }[] = [];
   /** burn mutation death trails — hurt the player, forcing movement */
   private burnTrails: { x: number; y: number; r: number; life: number; maxLife: number; dps: number }[] = [];
   /** bullet storm */
@@ -566,6 +699,24 @@ export class Game {
   private bgOffset = 0;
   private ambientT = 0;
   private glowCache = new Map<string, HTMLCanvasElement>();
+  // ---- 画质档 ----
+  /** 玩家选择的档位（持久化到 localStorage 'gfxQuality'） */
+  private gfxQuality: GfxQuality = 'auto';
+  /** 当前生效档位；'auto' 时由帧时探测从 high 逐级下调 */
+  private gfxTier: GfxTier = 'high';
+  /** 自适应探测：约 60 帧一个采样窗口 */
+  private frameSampleTime = 0;
+  private frameSampleCount = 0;
+  /** 连续慢帧（平均 >20ms）累计时长，达 2s 降一档 */
+  private slowSpan = 0;
+  /** 开局后的热机时间，避开首帧 JIT / 资源初始化造成的误判 */
+  private gfxWarmup = 0;
+  // 渐变缓存：背景在 resize 时重建；暗角按量化后的 vignette 值重建
+  private bgGradient: CanvasGradient | null = null;
+  private vignetteGradient: CanvasGradient | null = null;
+  private vignetteKey = -1;
+  /** HUD 集合字段（synergies/relics/paths/enchant*）脏标记 */
+  private hudCollectionsDirty = true;
 
   // overdrive ultimate + cheat
   private overdrive = 0;
@@ -575,6 +726,7 @@ export class Game {
   private dashHits = new Set<number>();
   private deathTimer = 0;
   private deathResult: GameOverResult | null = null;
+  private lastDamageSource = '';
 
   // sfx throttles
   private lastShotSnd = -1;
@@ -597,31 +749,25 @@ export class Game {
   private starsFar: { x: number; y: number; r: number; a: number; s: number }[] = [];
   private shapes: { x: number; y: number; r: number; rot: number; spin: number; sides: number; color: string; vy: number }[] = [];
   private demo: DemoDrone[] = [];
-  private demoSpawn = 0;
-  private demoBoom = 1;
 
   constructor(canvas: HTMLCanvasElement, cb: Callbacks) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d', { alpha: false })!;
     this.cb = cb;
     this.coarse = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches;
+    this.loop = this.loop.bind(this);
+    this.loadQuality();
     this.resize();
     this.bindInput();
-    this.loop = this.loop.bind(this);
-    this.raf = requestAnimationFrame(this.loop);
   }
 
   /* ------------------------------ setup ------------------------------ */
 
   resize = () => {
     const rect = this.canvas.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, this.coarse ? 1.5 : 2);
     this.W = Math.max(320, rect.width);
     this.H = Math.max(320, rect.height);
-    this.dpr = dpr;
-    this.canvas.width = Math.floor(this.W * dpr);
-    this.canvas.height = Math.floor(this.H * dpr);
-    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.resizeRenderTarget();
     this.stars = Array.from({ length: 60 }, () => ({
       x: Math.random() * this.W,
       y: Math.random() * this.H,
@@ -649,7 +795,35 @@ export class Game {
     }));
     this.px = clamp(this.px, 40, this.W - 40);
     this.py = clamp(this.py, 40, this.H - 40);
+    this.rebuildGradients();
+    this.requestFrame();
   };
+
+  private resizeRenderTarget() {
+    const cap = this.gfxTier === 'low' ? 1 : this.gfxTier === 'medium' || this.coarse ? 1.5 : 2;
+    const dpr = Math.min(window.devicePixelRatio || 1, cap);
+    const width = Math.floor(this.W * dpr);
+    const height = Math.floor(this.H * dpr);
+    if (this.dpr === dpr && this.canvas.width === width && this.canvas.height === height) return;
+    this.dpr = dpr;
+    this.canvas.width = width;
+    this.canvas.height = height;
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.glowCache.clear();
+    this.rebuildGradients();
+    this.requestFrame();
+  }
+
+  /** 尺寸相关渐变缓存重建（resize 时调用）；暗角渐变按量化 vignette 惰性重建 */
+  private rebuildGradients() {
+    const g = this.ctx.createLinearGradient(0, 0, 0, this.H);
+    g.addColorStop(0, '#0b111b');
+    g.addColorStop(0.5, '#101927');
+    g.addColorStop(1, '#0d1520');
+    this.bgGradient = g;
+    this.vignetteGradient = null;
+    this.vignetteKey = -1;
+  }
 
   private bindInput() {
     window.addEventListener('keydown', this.onKeyDown);
@@ -673,14 +847,16 @@ export class Game {
 
   private onKeyDown = (e: KeyboardEvent) => {
     const k = e.key.toLowerCase();
+    if (e.repeat) return;
+    if (e.target instanceof Element && e.target.closest('button, input, select, textarea') && k !== 'escape') return;
+    if (k === 'escape' || k === 'p') { this.togglePause(); return; }
+    if (this.state !== 'playing') return;
     if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) e.preventDefault();
     if (this.keys.has(k)) return;
     this.keys.add(k);
     if (k === ' ') this.dashRequested = true;
     if (k === 'q' || k === 'e' || k === 'shift') this.overRequested = true;
-    // Manual swing: lets melee parry on demand and pop mechanisms without nearby enemies.
     if (k === 'j' || k === 'f') this.manualAttack = true;
-    if (k === 'escape' || k === 'p') this.togglePause();
   };
 
   private onKeyUp = (e: KeyboardEvent) => {
@@ -736,12 +912,26 @@ export class Game {
 
   private setState(s: GameState) {
     this.state = s;
+    this.lastTime = 0;
     this.cb.onState(s);
+    this.requestFrame();
   }
 
-  startRun(coreId?: string, weaponId?: string) {
-    if (coreId && CORE_MAP[coreId]) this.core = CORE_MAP[coreId];
+  /**
+   * 开一局新的下潜。
+   * @param characterId 角色 id；角色绑定的核心会自动装配，未知 id 时沿用上一局配置
+   */
+  startRun(characterId?: string, weaponId?: string) {
+    this.loadQuality();
+    const char: Character | undefined = CHARACTER_MAP[characterId ?? this.characterId];
+    if (char) {
+      this.characterId = char.id;
+      if (CORE_MAP[char.coreId]) this.core = CORE_MAP[char.coreId];
+    }
     if (weaponId && WEAPON_MAP[weaponId]) this.weapon = WEAPON_MAP[weaponId];
+    // 星盘要在第一帧 syncHud 之前就知道本局武器，否则武器亲和着色会闪一下默认值
+    this.hud.weaponKind = this.weapon.kind;
+    this.hud.weaponColor = this.weapon.color;
     this.synergy = coreWeaponSynergy(this.core.id, this.weapon.id);
     this.resonance = 0;
     this.tier = 1;
@@ -769,6 +959,11 @@ export class Game {
     this.py = this.H / 2;
     this.pvx = this.pvy = 0;
     this.hp = this.maxHp = 100;
+    // ══════════ 局外成长：历史战绩换来的开局加成 ══════════
+    this.meta = loadMeta();
+    this.metaCommitted = false;
+    const perks = metaPerks(this.meta);
+    if (perks.bonusHp > 0) this.hp = this.maxHp = 100 + perks.bonusHp;
     this.iframe = 1;
     this.dashCd = 0;
     this.dashTime = 0;
@@ -845,6 +1040,7 @@ export class Game {
         enchStorm: 0,
         enchNature: 0,
         enchShadow: 0,
+        enchThunder: 0,
         enchBarrage: 0,
       };
     this.enchants = {};
@@ -861,13 +1057,24 @@ export class Game {
     if (this.core.id === 'singularity') this.stats.magnet *= 1.25;
     if (this.core.id === 'phaseblade') this.stats.dashCdMax *= 0.82;
     if (this.core.id === 'bloodpact') this.stats.lifesteal += 0.06;
+    // 角色起始属性偏移：在核心被动之后结算，让两者叠加而非互相覆盖
+    this.applyCharacterBias(char);
     this.levels = {};
+    this.dmgStacks = 0;
+    this.rateStacks = 0;
     this.activeSynergies.clear();
+    this.hudCollectionsDirty = true;
+    // ══════════ 天赋星盘：清空后点亮起点，再补上角色的起始天赋（不消耗点数）══════════
+    this.talentPoints = 0;
+    this.unlockedTalents.clear();
+    this.grantTalent(TALENT_ROOT_ID);
+    for (const id of char?.startTalents ?? []) this.grantTalent(id);
     this.bullets = [];
     this.ebullets = [];
     this.enemies = [];
     this.particles = [];
     this.texts = [];
+    this.lightningArcs = [];
     this.pickups = [];
     this.barrels = [];
     this.pylons = [];
@@ -890,7 +1097,7 @@ export class Game {
     this.wave = 0;
     this.kills = 0;
     this.score = 0;
-    this.gold = 0;
+    this.gold = perks.bonusGold;
     this.combo = 0;
     this.comboTimer = 0;
     this.elapsed = 0;
@@ -904,6 +1111,13 @@ export class Game {
     this.challengeSettled = false;
     this.rerolls = 2;
     this.rerollCount = 0;
+    this.freeRerollUsed = false;
+    this.mirrorReadyAt = 0;
+    this.relicShield = 0;
+    this.relicBuffs.timeCrystal = 0;
+    this.relicBuffs.bloodRune = 0;
+    this.echoAttackCount = 0;
+    this.relicEnemyEffects.clear();
     this.shopOffers = [];
     this.draftOffers = [];
     this.endless = false;
@@ -911,6 +1125,7 @@ export class Game {
     this.dashHits.clear();
     this.shake = 0;
     this.hitStop = 0;
+    this.impactCooldown = 0;
     this.flash = 0;
     this.timeScale = 1;
     this.timeScaleRecovery = 2.2;
@@ -923,6 +1138,8 @@ export class Game {
     this.dashBuffer = 0;
     this.deathTimer = 0;
     this.deathResult = null;
+    this.lastDamageSource = '';
+    sfx.startBgm();
     this.setState('playing');
     this.nextWave();
   }
@@ -937,8 +1154,115 @@ export class Game {
 
   setShake(on: boolean) { this.shakeEnabled = on; if (!on) this.shake = 0; }
   setHaptics(on: boolean) { this.hapticsEnabled = on; }
-  setReduceMotion(on: boolean) { this.reduceMotion = on; }
+  setReduceMotion(on: boolean) {
+    this.reduceMotion = on;
+    if (on) { this.hitStop = 0; this.flash = 0; this.shake = 0; }
+  }
   getSettings() { return { shake: this.shakeEnabled, haptics: this.hapticsEnabled, reduceMotion: this.reduceMotion }; }
+
+  /* ------------------------------ game feel ------------------------------ */
+
+  /**
+   * 施加一次手感反馈。所有维度按"取更重的那一个"叠加，
+   * 所以同一帧里小反馈永远不会把大反馈冲掉（暴击 + 击杀同帧时保留击杀的顿帧）。
+   *
+   * 无障碍门控集中在这里：shake 需要 shakeEnabled 且非 reduceMotion，
+   * hitStop 在 reduceMotion 下完全跳过（顿帧对前庭敏感人群最不友好）。
+   */
+  private applyFeel(f: FeelBeat) {
+    if (f.shake !== undefined && this.shakeEnabled && !this.reduceMotion) {
+      this.shake = Math.max(this.shake, f.shake);
+    }
+    if (f.hitStop !== undefined && !this.reduceMotion && (f.priority || this.impactCooldown <= 0 || this.hitStop > 0)) {
+      this.hitStop = Math.max(this.hitStop, f.hitStop);
+      this.impactCooldown = IMPACT_COOLDOWN;
+    }
+    if (f.flash !== undefined && !this.reduceMotion) this.flash = Math.max(this.flash, f.flash);
+    if (f.timeScale !== undefined) {
+      // 取 min：多个时缩同时命中时保留最慢的那个
+      this.timeScale = Math.min(this.timeScale, f.timeScale);
+      if (f.recovery !== undefined) this.timeScaleRecovery = f.recovery;
+    } else if (f.recovery !== undefined) {
+      this.timeScaleRecovery = f.recovery;
+    }
+  }
+
+  /* ------------------------------ graphics quality ------------------------------ */
+
+  /**
+   * 切换画质档。'auto' 交给帧时探测（从 high 起逐级下调），
+   * 'high'/'low' 手动锁定并覆盖自动结果。
+   */
+  setQuality(q: GfxQuality) {
+    this.gfxQuality = q;
+    try { localStorage.setItem(GFX_QUALITY_KEY, q); } catch { /* 隐私模式下写入失败，忽略 */ }
+    // auto 重新从 high 起探测；手动档直接锁定
+    this.gfxTier = q === 'auto' ? 'high' : q;
+    this.resetQualityProbe();
+    this.resizeRenderTarget();
+  }
+
+  getQuality(): GfxQuality { return this.gfxQuality; }
+
+  /** 当前生效档位。渲染层据此决定粒子上限 / 扫描线 / glow 尺寸 */
+  getTier(): GfxTier { return this.gfxTier; }
+
+  private loadQuality() {
+    let v: string | null = null;
+    try { v = localStorage.getItem(GFX_QUALITY_KEY); } catch { /* 同上 */ }
+    // 读不到（首次运行 / 隐私模式写入失败）时保留内存里已有的选择
+    if (v === 'high' || v === 'low' || v === 'auto') this.gfxQuality = v;
+    this.gfxTier = this.gfxQuality === 'auto' ? 'high' : this.gfxQuality;
+    this.resetQualityProbe();
+    this.resizeRenderTarget();
+  }
+
+  private resetQualityProbe() {
+    this.frameSampleTime = 0;
+    this.frameSampleCount = 0;
+    this.slowSpan = 0;
+    this.gfxWarmup = 1.5;
+  }
+
+  /** 当前生效的粒子上限 */
+  private get particleCap(): number {
+    if (this.reduceMotion || this.gfxTier === 'low') return PARTICLE_CAP.low;
+    if (this.gfxTier === 'medium') return PARTICLE_CAP.medium;
+    return PARTICLE_CAP.high;
+  }
+
+  /**
+   * 氛围光晕的屏上半径系数。低档减半：这些大半径低透明度圆是纯装饰的填充率大户，
+   * 与判定无关（aura 等表达机制范围的光圈不套用此系数）。
+   */
+  private get glowScale(): number { return this.gfxTier === 'low' ? 0.5 : 1; }
+
+  /** 扫描线等全屏后处理开关（渲染层读取；低于 high 档一律关闭） */
+  get scanlinesEnabled(): boolean { return this.gfxTier === 'high' && !this.reduceMotion; }
+
+  // 按时间窗口采样，避免越卡越要等待更多时间才能降档。
+  private sampleFrame(rawDt: number) {
+    if (this.gfxWarmup > 0) { this.gfxWarmup -= rawDt; return; }
+    if (this.gfxQuality !== 'auto' || this.gfxTier === 'low') return;
+    this.frameSampleTime += rawDt;
+    this.frameSampleCount++;
+    if (this.frameSampleTime < 0.5) return;
+    const span = this.frameSampleTime;
+    const avg = span / this.frameSampleCount;
+    this.frameSampleTime = 0;
+    this.frameSampleCount = 0;
+    if (avg > 0.020) {
+      this.slowSpan += span;
+      if (this.slowSpan >= 2) {
+        this.gfxTier = this.gfxTier === 'high' ? 'medium' : 'low';
+        this.slowSpan = 0;
+        this.resizeRenderTarget();
+        if (this.gfxTier === 'low') this.glowCache.clear();
+      }
+    } else {
+      this.slowSpan = 0;
+    }
+  }
 
   togglePause() {
     if (this.state === 'playing') this.setState('paused');
@@ -957,6 +1281,7 @@ export class Game {
     this.deathTimer = 0;
     this.deathResult = null;
     this.keys.clear();
+    sfx.stopBgm();
     this.setState('menu');
   }
 
@@ -981,9 +1306,51 @@ export class Game {
     this.manualAttack = true;
   }
 
-  /** Overdrive charge multiplier from core×weapon synergy. */
+  /** Overdrive charge multiplier from core×weapon synergy and combo relic. */
   private chargeMul() {
-    return SYNERGY_META[this.synergy].chargeMul;
+    const comboBoost = this.relics.includes('overclock_chip')
+      ? 1 + Math.min(0.5, Math.floor(this.combo / 10) * 0.05)
+      : 1;
+    return SYNERGY_META[this.synergy].chargeMul * comboBoost;
+  }
+
+  /** 回声弹匣按一次完整攻击计数；激光只在进入持续照射阶段时记一次。 */
+  private recordRelicAttack() {
+    if (!this.relics.includes('echo_mag')) return;
+    this.echoAttackCount++;
+    if (this.echoAttackCount < 5) return;
+    this.echoAttackCount = 0;
+    const radius = 132;
+    this.explosionFriendly(this.px, this.py, radius, this.stats.damage * 0.5 * this.coreDamageMul());
+    this.ringBurst(this.px, this.py, this.core.color, radius);
+    this.addText(this.px, this.py - 40, '回声脉冲!', this.core.color, 18);
+  }
+
+  /** 共振回路强化随机已有升级的主效果，保持强化有可感知的实际收益。 */
+  private strengthenRandomOwnedUpgrade() {
+    const owned = Object.keys(this.levels).filter((id) => (this.levels[id] ?? 0) > 0 && id !== TALENT_ROOT_ID);
+    if (!owned.length) return;
+    const id = pick(owned);
+    const upgrade = UPGRADES.find((u) => u.id === id);
+    const tags = upgrade?.tags ?? [];
+    if (id.includes('hp')) {
+      const gain = Math.max(1, Math.round(this.maxHp * 0.1));
+      this.maxHp += gain;
+      this.hp = Math.min(this.maxHp, this.hp + gain);
+    } else if (id.includes('speed') || id.includes('dash') || tags.includes('mobility')) this.stats.speed *= 1.1;
+    else if (tags.includes('rate') || /tempo|pump|tick/.test(id)) this.stats.fireRate *= 1.1;
+    else if (tags.includes('sustain')) this.stats.lifesteal += Math.max(0.005, Math.max(this.stats.lifesteal, this.stats.bladeSustain, this.stats.lifestealBurst) * 0.1);
+    else this.stats.damage *= 1.1;
+    this.addText(this.W / 2, this.H * 0.4, `共振强化 · ${upgrade?.name ?? TALENT_MAP[id]?.name ?? id} +10%`, '#f59e0b', 18);
+  }
+
+  private relicEnemyEffect(e: Enemy) {
+    let effect = this.relicEnemyEffects.get(e.id);
+    if (!effect) {
+      effect = { marked: false, slow: 0, orbitCd: 0 };
+      this.relicEnemyEffects.set(e.id, effect);
+    }
+    return effect;
   }
 
   /**
@@ -1021,6 +1388,7 @@ export class Game {
       return;
     }
     this.enchants[id] = cur + 1;
+    this.hudCollectionsDirty = true;
     const key = `ench${id.charAt(0).toUpperCase()}${id.slice(1)}` as keyof typeof this.stats;
     (this.stats[key] as number)++;
     this.addText(this.W / 2, this.H * 0.35, `附魔 · ${ench.name} Lv${cur + 1}`, ench.color, 26);
@@ -1098,7 +1466,12 @@ export class Game {
         this.damageEnemy(e, dmg * 0.3 * this.ench('frost'), hx, hy, false, 0, false);
       }
       e.freeze = Math.max(e.freeze, 0.6 + this.ench('frost') * 0.2);
-      this.addParticle(e.x, e.y, 0, -30, 0.25, 2, '#7dd3fc', 'spark');
+      const crystalCount = this.reduceMotion ? 3 : 6 + ((Math.random() * 3) | 0);
+      for (let i = 0; i < crystalCount; i++) {
+        const a = (i / crystalCount) * TAU + rand(-0.16, 0.16);
+        const speed = rand(45, 95);
+        this.addParticle(e.x, e.y, Math.cos(a) * speed, Math.sin(a) * speed, 0.3, rand(1.8, 3.2), '#a5f3fc', 'shard');
+      }
     }
 
     // Magma: one zone per proc window, capped to protect performance.
@@ -1108,8 +1481,9 @@ export class Game {
         x: hx, y: hy, r,
         life: 1.7, maxLife: 1.7,
         dps: this.stats.damage * (0.55 + this.ench('magma') * 0.28),
-        color: '#fb923c', slow: 0,
+        color: '#ff6b35', slow: 0,
       });
+      this.addParticle(hx, hy, 0, 0, 1, r * 0.55, '#ff6b35', 'smoke');
     }
 
     // Storm: attacks build movement momentum; decay is handled in updatePlayer.
@@ -1123,7 +1497,14 @@ export class Game {
     if (this.ench('nature') > 0) {
       const hitFactor = this.weapon.kind === 'melee' ? 0.42 : this.weapon.kind === 'shotgun' ? 0.08 : this.weapon.kind === 'laser' ? 0.055 : 0.14;
       const heal = Math.min(1.4, Math.max(0.08, dmg * 0.015)) * hitFactor * this.ench('nature');
+      const beforeHeal = this.hp;
       this.hp = Math.min(this.maxHp, this.hp + heal);
+      if (this.hp > beforeHeal) {
+        const leafCount = this.reduceMotion ? 2 : 5;
+        for (let i = 0; i < leafCount; i++) {
+          this.addParticle(this.px + rand(-12, 12), this.py + rand(-6, 8), rand(-24, 24), -80, 0.38, rand(1.6, 2.8), '#4ade80', 'spark');
+        }
+      }
     }
 
     // Shadow: controlled vortex generation, also capped.
@@ -1133,10 +1514,50 @@ export class Game {
         x: e.x, y: e.y, r,
         life: 1.65, maxLife: 1.65,
         dps: this.stats.damage * (0.42 + this.ench('shadow') * 0.24),
-        color: '#a78bfa', slow: 0.3,
+        color: '#a855f7', slow: 0.3,
       });
-      this.ringBurst(e.x, e.y, '#a78bfa', r * 0.5);
+      this.ringBurst(e.x, e.y, '#a855f7', r * 0.5);
     }
+
+    // Thunder: chance-based chain lightning; enchantCd throttle above keeps laser/aura sane.
+    if (this.ench('thunder') > 0) {
+      const lvl = this.ench('thunder');
+      if (Math.random() < 0.12 + lvl * 0.06) {
+        this.chainLightning(e, dmg * 0.5, 1 + lvl);
+        this.flash = Math.max(this.flash, 0.15);
+        this.addParticle(hx, hy, rand(-40, 40), rand(-90, -30), 0.22, 2, '#fde047', 'spark');
+      }
+    }
+  }
+
+  /**
+   * 应用角色起始属性偏移。键名规则见 characters.ts 文件头：
+   * 'hp' 抬生命上限，'xxxMul' 对 stats.xxx 做乘法，其余键对同名字段做加法。
+   */
+  private applyCharacterBias(char: Character | undefined) {
+    if (!char) return;
+    const stats = this.stats as unknown as Record<string, number>;
+    for (const [key, val] of Object.entries(char.statBias)) {
+      if (key === 'hp') {
+        this.maxHp += val;
+        this.hp = Math.max(1, this.hp + val);
+        continue;
+      }
+      if (key.endsWith('Mul')) {
+        const field = key.slice(0, -3);
+        if (typeof stats[field] === 'number') stats[field] *= val;
+        continue;
+      }
+      if (typeof stats[key] === 'number') stats[key] += val;
+    }
+  }
+
+  openCharacterSelect() {
+    this.enemies = [];
+    this.bullets = [];
+    this.ebullets = [];
+    this.pickups = [];
+    this.setState('characterselect');
   }
 
   openCoreSelect() {
@@ -1151,6 +1572,42 @@ export class Game {
     this.setState('weaponselect');
   }
 
+  /* --------------------------- 天赋星盘 --------------------------- */
+
+  /** 免费点亮一个节点（起始天赋／调试用），不检查邻接也不扣点数 */
+  private grantTalent(nodeId: string) {
+    if (this.unlockedTalents.has(nodeId)) return;
+    this.applyUpgradeEffect(nodeId);
+  }
+
+  getUnlockedTalents(): Set<string> {
+    return new Set(this.unlockedTalents);
+  }
+
+  getTalentPoints(): number {
+    return this.talentPoints;
+  }
+
+  unlockTalent(nodeId: string) {
+    if (this.state !== 'talent') return;
+    const node = TALENT_MAP[nodeId];
+    if (!node || !canUnlock(nodeId, this.unlockedTalents, this.weapon.kind)) return;
+    const cost = talentCost(node);
+    if (this.talentPoints < cost) return;
+    this.applyUpgradeEffect(nodeId);
+    this.talentPoints -= cost;
+    this.hudCollectionsDirty = true;
+    this.hud.talentPoints = this.talentPoints;
+    this.flash = Math.max(this.flash, 0.3);
+    sfx.talentUnlock();
+  }
+
+  closeTalentScreen() {
+    if (this.state !== 'talent') return;
+    this.setState('playing');
+    this.nextWave();
+  }
+
   getRunStats(): GameOverResult {
     return {
       score: Math.round(this.score),
@@ -1159,7 +1616,36 @@ export class Game {
       kills: this.kills,
       cheated: this.cheat,
       synergies: [...this.activeSynergies],
+      paths: UPGRADES
+        .filter((u) => u.layer === 'root' && (this.levels[u.id] ?? 0) > 0)
+        .map((u) => u.name),
+      relics: [...this.relics],
+      enchantLevels: { ...this.enchants },
+      gold: Math.round(this.gold),
+      deathCause: this.lastDamageSource || '未知',
+      unlockedTalents: [...this.unlockedTalents],
     };
+  }
+
+  /** 局外成长档案（只读副本，供档案 UI 展示） */
+  getMeta(): MetaData {
+    return { ...this.meta };
+  }
+
+  /** 一局结束时将战绩计入档案；cheat 局不计，且每局只计一次 */
+  private commitMeta() {
+    if (this.cheat || this.metaCommitted) return;
+    this.metaCommitted = true;
+    this.meta.runs += 1;
+    this.meta.totalKills += this.kills;
+    this.meta.bestWave = Math.max(this.meta.bestWave, this.wave);
+    if (this.victoryAwarded) this.meta.totalClears += 1;
+    // 本局战绩可能刚好满足某个角色的解锁条件，落盘前统一结算
+    for (const c of CHARACTERS) {
+      if (!c.unlockCondition || this.meta.unlockedCharacters.includes(c.id)) continue;
+      if (c.unlockCondition(this.meta)) this.meta.unlockedCharacters.push(c.id);
+    }
+    saveMeta(this.meta);
   }
 
   /** 通关后主动挑战无尽深渊：敌人进入指数强化曲线 */
@@ -1174,6 +1660,7 @@ export class Game {
   /** 通关后结算离场：胜利战绩计入排行榜 */
   finishRunVictorious() {
     if (this.state !== 'victory') return;
+    this.commitMeta();
     this.cb.onGameOver(this.getRunStats());
     this.setState('gameover');
   }
@@ -1242,16 +1729,18 @@ export class Game {
       boss: '首领降临',
     };
     this.waveModeLabel = modeNames[this.waveMode];
-    this.eliteBudget = this.waveMode === 'elite' ? 2 + Math.floor(w / 6) : 0;
+    const earlyElite = w === 4 ? 1 : w >= 3 && Math.random() < 0.3 ? 1 : 0;
+    this.eliteBudget = this.waveMode === 'elite' ? 2 + Math.floor(w / 6) : earlyElite;
     this.waveHpMul = this.waveMode === 'swarm' ? 0.72 : this.waveMode === 'rush' ? 0.88 : 1;
 
     if (isBoss) {
       list.push({ kind: 'boss', delay: 0.2 });
       const adds = 3 + Math.floor(w / 5);
       for (let i = 0; i < adds; i++) list.push({ kind: pick(['grunt', 'runner'] as EnemyKind[]), delay: 0.6 + i * 0.35 });
+      this.applyFeel(FEEL.bossWaveStart);
       sfx.boss();
     } else {
-      let count = Math.round(4 + w * 2.15);
+      let count = Math.round(6 + w * 1.8);
       if (this.waveMode === 'swarm') count = Math.round(count * 1.6);
       const pool: EnemyKind[] = ['grunt'];
       if (w >= 2) pool.push('runner');
@@ -1267,6 +1756,7 @@ export class Game {
       if (this.waveMode === 'arsenal') pool.push('shooter', 'shooter', 'tank', 'sniper');
       const gap = this.waveMode === 'rush' || this.waveMode === 'swarm' ? [0.07, 0.22] : [0.12, 0.42];
       for (let i = 0; i < count; i++) list.push({ kind: pick(pool), delay: i * rand(gap[0], gap[1]) });
+      this.applyFeel(FEEL.waveStart);
       sfx.wave();
     }
 
@@ -1299,10 +1789,25 @@ export class Game {
       this.addText(this.W / 2, this.H * 0.44, `诅咒 · ${curse.n} — ${curse.d}｜金币 ×${curse.g}`, '#ff5f7e', 20);
     }
 
+    // ---- 新敌种定点编成：数量确定不进随机池，也不被增殖诅咒复制 ----
+    if (!isBoss) {
+      // 冲锋者：w≥5 起，虫群波不加（虫群本就贴脸压迫，再加冲刺过载）
+      if (w >= 5 && this.waveMode !== 'swarm') {
+        const n = w >= 9 ? 2 + ((Math.random() * 2) | 0) : 1 + ((Math.random() * 2) | 0);
+        for (let i = 0; i < n; i++) list.push({ kind: 'charger', delay: rand(1, 3) });
+      }
+      // 孵化巢：w≥7 起，rush/swarm 波不加（快节奏波不适合持续刷兵）
+      if (w >= 7 && this.waveMode !== 'swarm' && this.waveMode !== 'rush') {
+        const n = w >= 11 ? 1 + ((Math.random() * 2) | 0) : 1;
+        for (let i = 0; i < n; i++) list.push({ kind: 'nest', delay: rand(0.5, 2) });
+      }
+    }
+
     this.spawnQueue = list;
     this.waveClearTimer = 0;
     this.waveStartTime = this.elapsed;
     this.waveHit = false;
+    this.freeRerollUsed = false;
     this.bestWaveCombo = 0;
     this.combo = 0;
     this.comboTimer = 0;
@@ -1334,12 +1839,9 @@ export class Game {
 
   private spawnEnemy(kind: EnemyKind) {
     const w = this.wave;
-    // ══════════ 数值曲线：15 波内平滑线性，无尽模式指数增压 ══════════
-    // 前期放缓（0.24/波），保证构筑有成长空间；
-    // 无尽模式 1.13^n 指数增长，让"无尽"真正成为构筑的试金石而非割草。
-    const over = Math.max(0, w - FINAL_WAVE);
-    const hpScale = (1 + (w - 1) * 0.24 + (over > 0 ? Math.pow(1.13, over) - 1 : 0)) * this.waveHpMul * this.curseHpMul;
-    const dmgScale = 1 + (w - 1) * 0.03 + over * 0.03;
+    // ══════════ 数值曲线：统一收敛到 formulas.ts，调参只改那一处 ══════════
+    const hpScale = enemyHpScale(w, this.waveHpMul, this.curseHpMul);
+    const dmgScale = enemyDmgScale(w);
     const margin = 46;
     const side = (Math.random() * 4) | 0;
     let x = 0;
@@ -1368,6 +1870,7 @@ export class Game {
       score: 10,
       color: ENEMY_COLORS[kind],
       flash: 0,
+      hitScale: 1, impactAt: -Infinity,
       slow: 0,
       spawnDelay: 0.55,
       fireTimer: rand(0.8, 2),
@@ -1384,6 +1887,10 @@ export class Game {
       enchantCd: 0,
       freeze: 0,
       timeStop: 0,
+      flankSide: Math.random() < 0.5 ? -1 : 1,
+      flankAngle: rand(Math.PI / 3, Math.PI / 2),
+      flankRange: rand(80, 120),
+      rangeHold: false,
     };
 
     switch (kind) {
@@ -1431,12 +1938,22 @@ export class Game {
         base.r = 15; base.hp = base.maxHp = 40 * hpScale; base.speed = 70; base.damage = 8; base.score = 40;
         base.fireTimer = 1.2;
         break;
+      case 'charger':
+        // 冲锋者：蓄力锁向后直线冲刺，预警线明确 —— 侧移即可躲开
+        base.r = 17; base.hp = base.maxHp = 30 * hpScale; base.speed = 88; base.damage = 18; base.score = 26;
+        base.fireTimer = 1.4; // 初始冷却，落地后不立刻起手
+        break;
+      case 'nest':
+        // 孵化巢：低速远离玩家，周期孵化杂兵 —— 优先拔除
+        base.r = 22; base.hp = base.maxHp = 55 * hpScale; base.speed = 36; base.damage = 10; base.score = 44;
+        base.fireTimer = 2.2; // 首次孵化前的喘息窗口
+        break;
     }
     base.damage *= dmgScale;
     base.speed *= this.curseSpeedMul;
 
     // elite variant — bigger, tougher, richer rewards
-    if (kind !== 'boss' && w >= 3 && (this.eliteBudget > 0 || Math.random() < 0.13 + w * 0.008)) {
+    if (kind !== 'boss' && w >= 3 && (this.eliteBudget > 0 || (w >= 6 && Math.random() < 0.13 + w * 0.008))) {
       base.elite = true;
       this.eliteBudget = Math.max(0, this.eliteBudget - 1);
       base.hp = base.maxHp = base.hp * 2.6;
@@ -1477,33 +1994,55 @@ export class Game {
 
   /* ------------------------------ loop ------------------------------ */
 
+  private requestFrame() {
+    if (!this.destroyed && !this.raf) this.raf = requestAnimationFrame(this.loop);
+  }
+
   private loop(t: number) {
+    this.raf = 0;
     if (this.destroyed) return;
-    this.raf = requestAnimationFrame(this.loop);
+    if (this.state !== 'playing' && this.state !== 'dying') {
+      this.render(0);
+      return;
+    }
     if (!this.lastTime) this.lastTime = t;
     let dt = (t - this.lastTime) / 1000;
     this.lastTime = t;
+    // 自适应画质用未截断的原始帧时采样（dt 会被 clamp 到 1/25，掩盖真实卡顿）
+    const rawDt = dt;
     dt = Math.min(dt, 1 / 25);
+    if (dt <= 0.0004) {
+      this.render(dt);
+      this.requestFrame();
+      return;
+    }
+    this.sampleFrame(rawDt);
     this.ambientT += dt;
+    this.impactCooldown = Math.max(0, this.impactCooldown - dt);
+    this.shake *= Math.exp(-12 * dt);
+    this.flash *= Math.exp(-18 * dt);
+    for (const e of this.enemies) {
+      e.flash = Math.max(0, e.flash - dt * 18);
+      e.hitScale += (1 - e.hitScale) * Math.min(1, dt * 22);
+    }
 
     if (this.state === 'playing') {
-      if (this.hitStop > 0) {
-        this.hitStop -= dt;
-        this.update(dt * 0.12);
-      } else {
-        this.update(dt * this.timeScale);
-      }
+      this.timeScale += (1 - this.timeScale) * Math.min(1, dt * this.timeScaleRecovery * (2 - this.timeScale));
+      if (this.timeScale > 0.985) { this.timeScale = 1; this.timeScaleRecovery = 2.2; }
+      const stopped = Math.min(dt, this.hitStop);
+      this.hitStop = Math.max(0, this.hitStop - dt);
+      if (stopped > 0) this.updateParticles(stopped);
+      if (dt > stopped) this.update((dt - stopped) * this.timeScale);
     } else if (this.state === 'dying') {
       this.updateDying(dt);
-    } else {
-      this.bgOffset += dt * 12;
-      this.updateParticles(dt * 0.5);
-      this.shake *= Math.pow(0.001, dt);
-      this.flash *= Math.pow(0.0005, dt);
-      if (this.state === 'menu') this.updateDemo(dt);
     }
     this.render(dt);
+    if (this.state === 'playing' || this.state === 'dying') this.requestFrame();
+  }
+
+  getHud(): Hud {
     this.syncHud();
+    return this.hud;
   }
 
   private syncHud() {
@@ -1516,6 +2055,7 @@ export class Game {
     const maxCharges = this.relics.includes('ghost_boots') ? 2 : 1;
     this.hud.dashReady = this.dashCharges >= maxCharges ? 1 : this.dashCharges > 0 ? 0.99 : 1 - clamp(this.dashCd / this.stats.dashCdMax, 0, 1);
     this.hud.enemiesLeft = this.enemies.length + this.spawnQueue.length;
+    this.hud.waveEnemyTotal = this.waveEnemyTotal;
     this.hud.time = this.elapsed;
     this.hud.level = Object.values(this.levels).reduce((a, b) => a + b, 0) + 1;
     this.hud.overdrive = clamp(this.overdrive, 0, 1);
@@ -1524,8 +2064,21 @@ export class Game {
     this.hud.rerolls = this.rerolls;
     this.hud.gold = Math.round(this.gold);
     this.hud.rerollCost = this.getRerollCost();
-    this.hud.synergies = [...this.activeSynergies];
+    if (this.hudCollectionsDirty) {
+      this.hudCollectionsDirty = false;
+      this.hud.synergies = [...this.activeSynergies];
+      this.hud.relics = [...this.relics];
+      this.hud.paths = UPGRADES
+        .filter((u) => u.layer === 'root' && (this.levels[u.id] ?? 0) > 0)
+        .map((u) => u.name);
+      this.hud.enchantLevels = { ...this.enchants };
+      this.hud.enchantIcons = Object.entries(this.enchants)
+        .filter(([, level]) => level > 0)
+        .map(([id]) => ENCHANT_MAP[id]?.icon ?? '?');
+    }
     this.hud.parryChain = this.parryChain;
+    this.hud.characterId = this.characterId;
+    this.hud.talentPoints = this.talentPoints;
     this.hud.coreId = this.core.id;
     this.hud.coreName = this.core.name;
     this.hud.coreIcon = this.core.icon;
@@ -1539,8 +2092,7 @@ export class Game {
     this.hud.weaponIcon = this.weapon.icon;
     this.hud.weaponColor = this.weapon.color;
     this.hud.weaponKind = this.weapon.kind;
-    this.hud.relics = [...this.relics];
-    const boss = this.enemies.find((e) => e.kind === 'boss');
+    const boss = this.enemies.find((e) => e.kind === 'boss' && !e.dead);
     if (boss) {
       this.hud.bossHp = Math.max(0, Math.round(boss.hp));
       this.hud.bossMaxHp = Math.round(boss.maxHp);
@@ -1558,13 +2110,6 @@ export class Game {
     this.hud.synergyLevel = this.synergy;
     this.hud.synergyLabel = SYNERGY_META[this.synergy].label;
     this.hud.synergyColor = SYNERGY_META[this.synergy].color;
-    this.hud.paths = UPGRADES
-      .filter((u) => u.layer === 'root' && (this.levels[u.id] ?? 0) > 0)
-      .map((u) => u.name);
-    this.hud.enchantLevels = { ...this.enchants };
-    this.hud.enchantIcons = Object.entries(this.enchants)
-      .filter(([, level]) => level > 0)
-      .map(([id]) => ENCHANT_MAP[id]?.icon ?? '?');
     this.hud.contextualHint = this.getContextualHint();
     const live = this.enemies.length + this.spawnQueue.length;
     if (this.challenge === 'nohit') {
@@ -1604,71 +2149,24 @@ export class Game {
     return '';
   }
 
-  /* ------------------------------ menu demo ------------------------------ */
-
-  private updateDemo(dt: number) {
-    this.demoSpawn -= dt;
-    if (this.demo.length < 9 && this.demoSpawn <= 0) {
-      this.demoSpawn = rand(0.3, 0.7);
-      const kind = pick(['grunt', 'runner', 'shooter', 'tank', 'bomber'] as EnemyKind[]);
-      const margin = 60;
-      const side = (Math.random() * 4) | 0;
-      let x = 0;
-      let y = 0;
-      if (side === 0) { x = rand(margin, this.W - margin); y = margin; }
-      else if (side === 1) { x = this.W - margin; y = rand(margin, this.H - margin); }
-      else if (side === 2) { x = rand(margin, this.W - margin); y = this.H - margin; }
-      else { x = margin; y = rand(margin, this.H - margin); }
-      const sides = kind === 'shooter' ? 5 : kind === 'tank' ? 4 : kind === 'bomber' ? 0 : 3;
-      this.demo.push({
-        x, y,
-        vx: (this.W / 2 - x) * rand(0.04, 0.12) + rand(-40, 40),
-        vy: (this.H / 2 - y) * rand(0.04, 0.12) + rand(-40, 40),
-        r: rand(12, kind === 'tank' ? 30 : 20),
-        color: ENEMY_COLORS[kind],
-        rot: rand(0, TAU),
-        spin: rand(-1.6, 1.6),
-        sides,
-      });
-    }
-    for (const d of this.demo) {
-      d.x += d.vx * dt;
-      d.y += d.vy * dt;
-      d.rot += d.spin * dt;
-      if (d.x < -60) d.x = this.W + 50;
-      if (d.x > this.W + 60) d.x = -50;
-      if (d.y < -60) d.y = this.H + 50;
-      if (d.y > this.H + 60) d.y = -50;
-    }
-    this.demoBoom -= dt;
-    if (this.demoBoom <= 0 && this.demo.length > 3) {
-      this.demoBoom = rand(0.8, 1.6);
-      const i = (Math.random() * this.demo.length) | 0;
-      const d = this.demo.splice(i, 1)[0];
-      this.ringBurst(d.x, d.y, d.color, d.r * 2);
-      for (let k = 0; k < 22; k++) {
-        const a = Math.random() * TAU;
-        const sp = rand(60, 320);
-        this.addParticle(d.x, d.y, Math.cos(a) * sp, Math.sin(a) * sp, rand(0.35, 0.8), rand(2, 4.5), k % 3 === 0 ? '#ffffff' : d.color, k % 4 === 0 ? 'shard' : 'spark');
-      }
-      this.shake = Math.max(this.shake, 4);
-      sfx.boom(false, 0.5);
-    }
-    if (Math.random() < dt * 6) {
-      this.addParticle(rand(0, this.W), rand(0, this.H), rand(-14, 14), rand(-24, -6), rand(0.8, 1.6), rand(1, 2.4), pick(['#7ef9e0', '#c77dff', '#38bdf8']), 'smoke');
-    }
-  }
-
   /* ------------------------------ update ------------------------------ */
+
+  /** 双指针原地移除 dead 实体，每帧 update 末尾调用一次 */
+  private compactEnemies() {
+    const arr = this.enemies;
+    let w = 0;
+    const n = arr.length;
+    for (let r = 0; r < n; r++) {
+      if (!arr[r].dead) arr[w++] = arr[r];
+    }
+    arr.length = w;
+  }
 
   private update(dt: number) {
     this.elapsed += dt;
+    this.grid.rebuild(this.enemies);
     this.bgOffset += dt * 18;
-    this.shake *= Math.pow(0.0016, dt);
-    this.flash *= Math.pow(0.0005, dt);
     this.vignette += ((this.hp / this.maxHp < 0.34 ? 1 : 0) - this.vignette) * Math.min(1, dt * 4);
-    this.timeScale += (1 - this.timeScale) * Math.min(1, dt * this.timeScaleRecovery);
-    if (this.timeScale > 0.985) { this.timeScale = 1; this.timeScaleRecovery = 2.2; }
     if (this.parryChainTimer > 0) {
       this.parryChainTimer -= dt;
       if (this.parryChainTimer <= 0) this.parryChain = 0;
@@ -1685,22 +2183,26 @@ export class Game {
     this.updateLaser(dt);
     if (this.state !== 'playing') {
       this.updateParticles(dt);
+      this.compactEnemies();
       return;
     }
     this.updateWave(dt);
     if (this.state !== 'playing') {
       this.updateParticles(dt);
+      this.compactEnemies();
       return;
     }
     this.updateEnemies(dt);
     if (this.state !== 'playing') {
       this.updateParticles(dt);
+      this.compactEnemies();
       return;
     }
     this.updateBullets(dt);
     this.updateEnemyBullets(dt);
     this.updatePickups(dt);
     this.updateParticles(dt);
+    this.compactEnemies();
 
     if (this.comboTimer > 0) {
       this.comboTimer -= dt;
@@ -1710,8 +2212,6 @@ export class Game {
 
   private updateDying(dt: number) {
     this.bgOffset += dt * 7;
-    this.shake *= Math.pow(0.006, dt);
-    this.flash *= Math.pow(0.002, dt);
     this.timeScale += (0.55 - this.timeScale) * Math.min(1, dt * 3);
     this.updateParticles(dt);
     for (let i = this.ebullets.length - 1; i >= 0; i--) {
@@ -1721,7 +2221,7 @@ export class Game {
       b.vy *= Math.pow(0.02, dt);
       b.x += b.vx * dt;
       b.y += b.vy * dt;
-      if (b.life <= 0) this.ebullets.splice(i, 1);
+      if (b.life <= 0) this.removeEnemyBullet(i);
     }
     this.deathTimer -= dt;
     if (this.deathTimer <= 0 && this.deathResult) {
@@ -1749,8 +2249,10 @@ export class Game {
       this.swingAngleOffset = sw.angleOffset;
       sfx.slash(2);
 
-      for (const e of [...this.enemies]) {
-        if (e.spawnDelay > 0) continue;
+      const en = this.enemies.length;
+      for (let k = 0; k < en; k++) {
+        const e = this.enemies[k];
+        if (e.dead || e.spawnDelay > 0) continue;
         const dx = e.x - this.px;
         const dy = e.y - this.py;
         if (Math.hypot(dx, dy) > radius + e.r) continue;
@@ -1768,9 +2270,11 @@ export class Game {
           e.fuse = -1;
           this.addText(e.x, e.y - 12, '拆弹!', '#38f8d4', 13);
         }
-        this.damageEnemy(e, dmg, e.x, e.y, crit, 0.8);
+        this.damageEnemy(e, dmg, e.x, e.y, crit, 1.0);
       }
-      for (const b of [...this.barrels]) {
+      const bn = this.barrels.length;
+      for (let k = 0; k < bn; k++) {
+        const b = this.barrels[k];
         if (Math.hypot(b.x - this.px, b.y - this.py) < radius + b.r) this.damageBarrel(b, s.damage);
       }
       for (let k = 0; k < 4; k++) {
@@ -1815,6 +2319,7 @@ export class Game {
         this.laserTimer = 0.75 * s.laserDuration;
         this.laserTickTimer = 0;
         this.laserHitCount = 0;
+        this.recordRelicAttack();
         this.shake = this.shakeEnabled && !this.reduceMotion ? Math.max(this.shake, 5) : this.shake;
         sfx.heavySlash();
       }
@@ -1880,8 +2385,8 @@ export class Game {
       const dirY = Math.sin(a);
       let hitOne = false;
 
-      const candidates = [...this.enemies]
-        .filter((e) => e.spawnDelay <= 0)
+      const candidates = this.enemies
+        .filter((e) => !e.dead && e.spawnDelay <= 0)
         .map((e) => {
           const rel = (e.x - this.px) * dirX + (e.y - this.py) * dirY;
           const perp = Math.abs(-(e.x - this.px) * dirY + (e.y - this.py) * dirX);
@@ -1905,7 +2410,7 @@ export class Game {
             }
           }
         }
-        const crit = this.cheat || (s.laserTickCrit > 0 && Math.random() < s.laserTickCrit);
+        const crit = this.cheat || Math.random() < s.crit + s.laserTickCrit;
         if (crit) dmg *= 2.2;
         this.damageEnemy(c.e, dmg, c.e.x, c.e.y, crit, 0.05);
         this.laserHitCount++;
@@ -1929,7 +2434,7 @@ export class Game {
       if (this.dashTime <= 0 && Math.hypot(this.px - b.x, this.py - b.y) < b.r + this.pr) {
         if (this.burnTick <= 0) {
           this.burnTick = 0.35;
-          this.hurtPlayer(b.dps * 0.35, 0, 0);
+          this.hurtPlayer(b.dps * 0.35, 0, 0, '焚躯灼烧');
           if (this.state !== 'playing') return;
           this.addText(this.px, this.py - 26, '灼烧!', '#fb923c', 14);
         }
@@ -1951,7 +2456,9 @@ export class Game {
   }
 
   private updateBarrels(dt: number) {
-    for (const b of [...this.barrels]) {
+    // 倒序：detonateBarrel 会 splice 自身
+    for (let i = this.barrels.length - 1; i >= 0; i--) {
+      const b = this.barrels[i];
       b.flash = Math.max(0, b.flash - dt * 5);
       if (!b.armed) continue;
       b.fuse -= dt;
@@ -2079,6 +2586,8 @@ export class Game {
     this.overActive = Math.max(0, this.overActive - dt);
     this.swingProgress = Math.max(0, this.swingProgress - dt * (5.5 + s.fireRate * 0.5));
     this.overloadTime = Math.max(0, this.overloadTime - dt);
+    this.relicBuffs.timeCrystal = Math.max(0, this.relicBuffs.timeCrystal - dt);
+    this.relicBuffs.bloodRune = Math.max(0, this.relicBuffs.bloodRune - dt);
     if (this.meleeResetTimer > 0) {
       this.meleeResetTimer -= dt;
       if (this.meleeResetTimer <= 0) this.meleeStep = 0;
@@ -2108,7 +2617,7 @@ export class Game {
       if (d < this.hazard.r + this.pr && this.dashTime <= 0) {
         if (this.hazardTick <= 0) {
           this.hazardTick = 0.24;
-          this.hurtPlayer(7, (this.px - this.hazard.x)/ (d||1), (this.py - this.hazard.y)/(d||1));
+          this.hurtPlayer(7, (this.px - this.hazard.x)/ (d||1), (this.py - this.hazard.y)/(d||1), '危险区');
           if (this.state !== 'playing') return;
           if (this.hapticsEnabled) { try { navigator.vibrate(20); } catch {} }
           sfx.hazard();
@@ -2138,16 +2647,19 @@ export class Game {
         const dir = mv.x || mv.y ? mv : { x: Math.cos(this.facing), y: Math.sin(this.facing) };
         const d = Math.hypot(dir.x, dir.y) || 1;
         this.dashDir = { x: dir.x / d, y: dir.y / d };
-        this.dashTime = clamp(this.weapon.dashDist / 960, 0.11, 0.22);
+        this.dashTime = clamp(this.weapon.dashDist / MOVE.dashSpeed, 0.11, 0.22)
+          * (this.relics.includes('dark_engine') ? 1.4 : 1);
         this.dashHits.clear();
         this.iframe = Math.max(this.iframe, 0.28);
         this.perfectWindow = 0.20 + s.perfect * 0.06 + (this.cheat ? 0.08 : 0);
-        if (this.shakeEnabled && !this.reduceMotion) this.shake = Math.max(this.shake, 5);
+        this.applyFeel(FEEL.dash);
         sfx.dash();
         if (this.hapticsEnabled) { try { navigator.vibrate(18); } catch {} }
         for (let i = 0; i < 12; i++) {
           this.addParticle(this.px, this.py, rand(-160, 160) - this.dashDir.x * 200, rand(-160, 160) - this.dashDir.y * 200, 0.35, rand(2, 4), '#7ef9e0', 'spark');
         }
+        // 起步瞬间沿反方向甩一束方向性碎片，把"弹开"的推力画出来
+        this.impactBurst(this.px, this.py, Math.atan2(-this.dashDir.y, -this.dashDir.x), 6, '#7ef9e0', 0.4);
     }
 
     // Sustained aggression has a small mechanical payoff, not only a score bonus.
@@ -2162,13 +2674,24 @@ export class Game {
     // Decay storm enchant speed buff
     this.stormSpeedBuff = Math.max(0, this.stormSpeedBuff - dt * 0.3);
     const stormMul = 1 + this.stormSpeedBuff;
-    let speed = s.speed * comboFury * this.coreSpeedMul() * laserDrag * stormMul;
+    const crystalMul = this.relicBuffs.timeCrystal > 0 ? 1.4 : 1;
+    let speed = s.speed * comboFury * this.coreSpeedMul() * laserDrag * stormMul * crystalMul;
+    const wasDashing = this.dashTime > 0;
     if (this.dashTime > 0) {
       this.dashTime -= dt;
-      speed = 960;
+      speed = MOVE.dashSpeed;
       this.pvx = this.dashDir.x * speed;
       this.pvy = this.dashDir.y * speed;
-      this.afterimages.push({ x: this.px, y: this.py, life: 0.32, a: 0.55 });
+      // 残影略提亮，冲刺途中再补少量拖尾，让位移轨迹更"拉丝"
+      this.afterimages.push({ x: this.px, y: this.py, life: 0.32, a: 0.68 });
+      if (!this.reduceMotion && Math.random() < dt * 40) {
+        this.addParticle(
+          this.px, this.py,
+          -this.dashDir.x * rand(60, 180) + rand(-40, 40),
+          -this.dashDir.y * rand(60, 180) + rand(-40, 40),
+          0.22, rand(1.5, 3), '#7ef9e0', 'impact',
+        );
+      }
       if ((this.levels.dash_deepen1 ?? 0) > 0 && Math.random() < dt * 18) {
         this.zones.push({
           x: this.px, y: this.py, r: 28, life: 0.8, maxLife: 0.8,
@@ -2177,7 +2700,7 @@ export class Game {
       }
     } else {
       const target = { x: this.moveVec.x * speed, y: this.moveVec.y * speed };
-      const accel = this.moveVec.x || this.moveVec.y ? 16 : 12;
+      const accel = this.moveVec.x || this.moveVec.y ? MOVE.accelRate : MOVE.decelRate;
       this.pvx += (target.x - this.pvx) * Math.min(1, dt * accel);
       this.pvy += (target.y - this.pvy) * Math.min(1, dt * accel);
     }
@@ -2188,19 +2711,30 @@ export class Game {
     if (this.px > this.W - pad) { this.px = this.W - pad; this.pvx = 0; }
     if (this.py < pad) { this.py = pad; this.pvy = 0; }
     if (this.py > this.H - pad) { this.py = this.H - pad; this.pvy = 0; }
+    if (wasDashing && this.dashTime <= 0 && this.relics.includes('void_anchor') && this.zones.length < 36) {
+      this.zones.push({
+        x: this.px, y: this.py, r: 112, life: 1, maxLife: 1,
+        dps: 0, color: '#6366f1', slow: 0, slowMul: 0.5,
+      });
+      this.ringBurst(this.px, this.py, '#6366f1', 112);
+    }
 
-    // Dash damage belongs to melee by default. Ranged weapons only gain it
-    // through an explicit compatible transform (which their normal drafts do not show).
-    if (this.dashTime > 0 && (this.weapon.nativeDashDmg || s.dashstrike > 0)) {
+    // Dash damage belongs to melee by default. Dark Engine adds its slow to every weapon.
+    const canDashDamage = this.weapon.nativeDashDmg || s.dashstrike > 0;
+    const darkDash = this.relics.includes('dark_engine');
+    if (this.dashTime > 0 && (canDashDamage || darkDash)) {
       const dashDmg = (22 + s.damage * 0.9 + s.dashstrike * 18) * (this.cheat ? 3 : 1);
-      for (const e of [...this.enemies]) {
-        if (e.spawnDelay > 0 || this.dashHits.has(e.id)) continue;
+      const en = this.enemies.length;
+      for (let i = 0; i < en; i++) {
+        const e = this.enemies[i];
+        if (e.dead || e.spawnDelay > 0 || this.dashHits.has(e.id)) continue;
         if (Math.hypot(e.x - this.px, e.y - this.py) < e.r + this.pr + 12) {
           this.dashHits.add(e.id);
-          this.damageEnemy(e, dashDmg, e.x, e.y, true, 0.7, false);
-          this.ringBurst(e.x, e.y, '#7ef9e0', e.r * 1.4);
+          if (canDashDamage) this.damageEnemy(e, dashDmg, e.x, e.y, true, 0.7, false);
+          if (darkDash) this.relicEnemyEffect(e).slow = Math.max(this.relicEnemyEffect(e).slow, 1);
+          this.ringBurst(e.x, e.y, darkDash ? '#7c3aed' : '#7ef9e0', e.r * 1.4);
           this.shake = Math.max(this.shake, 8);
-          if ((this.levels.dash_deepen2 ?? 0) > 0 && this.dashChainCount < 3) {
+          if (canDashDamage && (this.levels.dash_deepen2 ?? 0) > 0 && this.dashChainCount < 3) {
             this.dashChainCount++;
             this.dashChainTimer = 1.4;
             this.dashCd = 0;
@@ -2230,7 +2764,9 @@ export class Game {
       let diff = ang - this.facing;
       while (diff > Math.PI) diff -= TAU;
       while (diff < -Math.PI) diff += TAU;
-      this.facing += diff * Math.min(1, dt * 16);
+      // 偏差越大转得越快：远距离切目标不再"慢慢摇"，近距离微调仍然稳
+      const snap = 16 + Math.abs(diff) * 5;
+      this.facing += diff * Math.min(1, dt * snap);
     } else if (this.moveVec.x || this.moveVec.y) {
       this.facing = Math.atan2(this.moveVec.y, this.moveVec.x);
     }
@@ -2263,9 +2799,22 @@ export class Game {
         const a = this.orbitAngle + (i * TAU) / s.orbit;
         const ox = this.px + Math.cos(a) * radius;
         const oy = this.py + Math.sin(a) * radius;
-        for (const e of [...this.enemies]) {
-          if (e.spawnDelay > 0) continue;
+        const en = this.enemies.length;
+        for (let k = 0; k < en; k++) {
+          const e = this.enemies[k];
+          if (e.dead || e.spawnDelay > 0) continue;
           if (Math.hypot(e.x - ox, e.y - oy) < e.r + 9) {
+            if (this.relics.includes('quantum_link')) {
+              const effect = this.relicEnemyEffect(e);
+              if (effect.orbitCd <= 0) {
+                effect.orbitCd = 0.25;
+                if (!effect.marked && Math.random() < 0.2) {
+                  effect.marked = true;
+                  this.addText(e.x, e.y - e.r - 10, '量子标记!', '#06b6d4', 14);
+                  this.ringBurst(e.x, e.y, '#06b6d4', e.r * 1.8);
+                }
+              }
+            }
             this.damageEnemy(e, s.damage * 0.55 * dt * 8, ox, oy, false, 0.2, false);
           }
         }
@@ -2281,8 +2830,11 @@ export class Game {
       const radius = 78 + s.aura * 14;
       if (this.auraTick <= 0) {
         this.auraTick = 0.25;
-        for (const e of [...this.enemies]) {
-          if (e.spawnDelay > 0) continue;
+        const near = this.grid.queryCircle(this.px, this.py, radius);
+        const nn = near.length;
+        for (let k = 0; k < nn; k++) {
+          const e = near[k];
+          if (e.dead || e.spawnDelay > 0) continue;
           if (Math.hypot(e.x - this.px, e.y - this.py) < radius + e.r) {
             this.damageEnemy(e, 3 + s.aura * 3.5, e.x, e.y, false, 0, false);
           }
@@ -2295,6 +2847,7 @@ export class Game {
 
   private shoot() {
     const s = this.stats;
+    this.recordRelicAttack();
     const storming = this.stormTime > 0;
     const dmgMul = (this.cheat ? 2.2 : 1) * this.coreDamageMul();
     const w = this.weapon;
@@ -2330,7 +2883,7 @@ export class Game {
       const arcWidth = isHeavy ? TAU : 2.4 + guardExtra; // 360° on heavy step!
 
       if (isHeavy) {
-        this.shake = Math.max(this.shake, 6.5);
+        this.shake = Math.max(this.shake, 8);
         this.ringBurst(this.px, this.py, '#34d399', slashRadius);
         sfx.heavySlash();
         if (this.hapticsEnabled) { try { navigator.vibrate([10, 20]); } catch {} }
@@ -2344,8 +2897,10 @@ export class Game {
       }
 
       // Hit enemies
-      for (const e of [...this.enemies]) {
-        if (e.spawnDelay > 0) continue;
+      const en = this.enemies.length;
+      for (let k = 0; k < en; k++) {
+        const e = this.enemies[k];
+        if (e.dead || e.spawnDelay > 0) continue;
         const dx = e.x - this.px;
         const dy = e.y - this.py;
         const d = Math.hypot(dx, dy);
@@ -2373,18 +2928,22 @@ export class Game {
               e.vy += Math.sin(pa) * 520;
               this.addText(e.x, e.y - 12, '拆弹!', '#38f8d4', 14);
             }
-            this.damageEnemy(e, dmg, e.x, e.y, crit, isHeavy ? 1.8 : 1.1);
+            this.damageEnemy(e, dmg, e.x, e.y, crit, isHeavy ? 2.5 : 1.5);
           }
         }
       }
 
       // Also hit Props (barrels / pylons)
-      for (const b of [...this.barrels]) {
+      const bn = this.barrels.length;
+      for (let k = 0; k < bn; k++) {
+        const b = this.barrels[k];
         if (Math.hypot(b.x - this.px, b.y - this.py) < slashRadius + b.r) {
           this.damageBarrel(b, s.damage * 1.5);
         }
       }
-      for (const pylon of [...this.pylons]) {
+      // 倒序：damagePylon 摧毁时会 splice 自身
+      for (let k = this.pylons.length - 1; k >= 0; k--) {
+        const pylon = this.pylons[k];
         if (!pylon.friendly && Math.hypot(pylon.x - this.px, pylon.y - this.py) < slashRadius + pylon.r) {
           this.damagePylon(pylon, s.damage * 1.35);
         }
@@ -2411,29 +2970,27 @@ export class Game {
             const split = (this.levels.guard_deepen2 ?? 0) > 0 ? 3 : 1;
             for (let r = 0; r < split; r++) {
               const a = refAngle + (r - (split - 1) / 2) * 0.18;
-              this.bullets.push({
-                x: eb.x,
-                y: eb.y,
-                vx: Math.cos(a) * s.bulletSpeed * 1.15,
-                vy: Math.sin(a) * s.bulletSpeed * 1.15,
-                r: eb.r * 1.4,
-                dmg: s.damage * 1.6 * (s.meleeGuard ? 1.8 : 1) * dmgMul,
-                pierce: 1,
-                crit: true,
-                life: 1.2,
-                hit: new Set(),
-                trail: [],
-                bounce: 0,
-              });
+              this.spawnBullet(
+                eb.x,
+                eb.y,
+                Math.cos(a) * s.bulletSpeed * 1.15,
+                Math.sin(a) * s.bulletSpeed * 1.15,
+                eb.r * 1.4,
+                s.damage * 1.6 * (s.meleeGuard ? 1.8 : 1) * dmgMul,
+                1,
+                true,
+                1.2,
+                0,
+              );
             }
             if ((this.levels.guard_deepen1 ?? 0) > 0) {
               this.timeScale = 0.72;
               this.timeScaleRecovery = 14;
-              this.hitStop = Math.max(this.hitStop, 0.02);
+              this.applyFeel({ hitStop: 0.02 });
             }
             this.addText(eb.x, eb.y - 12, '反弹!', '#a78bfa', 14);
-            sfx.perfect();
-            this.ebullets.splice(i, 1);
+            sfx.parry();
+            this.removeEnemyBullet(i);
           }
         }
       }
@@ -2461,41 +3018,41 @@ export class Game {
         const off = (i / (n - 1) - 0.5) * spread;
         const a = this.facing + off + rand(-0.035, 0.035);
         const crit = this.cheat || Math.random() < s.crit;
-        this.bullets.push({
-          x: this.px + Math.cos(a) * 18,
-          y: this.py + Math.sin(a) * 18,
-          vx: Math.cos(a) * s.bulletSpeed * 0.85, // slower but heavier pellets
-          vy: Math.sin(a) * s.bulletSpeed * 0.85,
-          r: s.bulletR * (crit ? 1.45 : 1.15),
-          dmg: s.damage * (crit ? 2.4 : 1) * dmgMul,
-          pierce: s.pierce + (this.cheat ? 3 : 0) + (storming ? 99 : 0),
+        this.spawnBullet(
+          this.px + Math.cos(a) * 18,
+          this.py + Math.sin(a) * 18,
+          Math.cos(a) * s.bulletSpeed * 0.85, // slower but heavier pellets
+          Math.sin(a) * s.bulletSpeed * 0.85,
+          s.bulletR * (crit ? 1.45 : 1.15),
+          s.damage * (crit ? 2.4 : 1) * dmgMul,
+          s.pierce + (this.cheat ? 3 : 0) + (storming ? 99 : 0),
           crit,
-          life: 0.8, // shorter ranged pellets
-          hit: new Set(),
-          trail: [],
-          bounce: s.ricochet + (storming && this.tier >= 2 ? 1 : 0),
-        });
+          0.8, // shorter ranged pellets
+          s.ricochet + (storming && this.tier >= 2 ? 1 : 0),
+          0,
+          i >= n - this.ench('barrage') * 3 ? '#ff2f8e' : undefined,
+        );
       }
       if (s.shotgunSlug) {
         // One deliberate central projectile, distinct from pellet spread.
-        this.bullets.push({
-          x: this.px + Math.cos(this.facing) * 20, y: this.py + Math.sin(this.facing) * 20,
-          vx: Math.cos(this.facing) * s.bulletSpeed * 1.25, vy: Math.sin(this.facing) * s.bulletSpeed * 1.25,
-          r: s.bulletR * 1.9, dmg: s.damage * 3.2 * s.shotgunSlugDmg * dmgMul,
-          pierce: s.shotgunSlugPierce, crit: true, life: 1.35, hit: new Set(), trail: [], bounce: 0,
-        });
+        this.spawnBullet(
+          this.px + Math.cos(this.facing) * 20, this.py + Math.sin(this.facing) * 20,
+          Math.cos(this.facing) * s.bulletSpeed * 1.25, Math.sin(this.facing) * s.bulletSpeed * 1.25,
+          s.bulletR * 1.9, s.damage * 3.2 * s.shotgunSlugDmg * dmgMul,
+          s.shotgunSlugPierce, true, 1.35, 0,
+        );
       }
       // Double-barrel: a second, weaker volley fires a beat later.
       if (s.shotgunVolley) {
         for (let v = 0; v < n; v++) {
           const off = (v / Math.max(1, n - 1) - 0.5) * spread * 1.15;
           const a = this.facing + off + rand(-0.05, 0.05);
-          this.bullets.push({
-            x: this.px + Math.cos(a) * 16, y: this.py + Math.sin(a) * 16,
-            vx: Math.cos(a) * s.bulletSpeed * 0.78, vy: Math.sin(a) * s.bulletSpeed * 0.78,
-            r: s.bulletR * 1.05, dmg: s.damage * 0.7 * dmgMul,
-            pierce: s.pierce, crit: false, life: 0.72, hit: new Set(), trail: [], bounce: s.ricochet,
-          });
+          this.spawnBullet(
+            this.px + Math.cos(a) * 16, this.py + Math.sin(a) * 16,
+            Math.cos(a) * s.bulletSpeed * 0.78, Math.sin(a) * s.bulletSpeed * 0.78,
+            s.bulletR * 1.05, s.damage * 0.7 * dmgMul,
+            s.pierce, false, 0.72, s.ricochet,
+          );
         }
       }
       this.muzzle = 1;
@@ -2529,21 +3086,20 @@ export class Game {
         const off = n === 1 ? 0 : (i / (n - 1) - 0.5) * spread * 2;
         const a = this.facing + off + rand(-0.022, 0.022);
         const crit = this.cheat || cadenceCrit || Math.random() < s.crit;
-        this.bullets.push({
-          x: this.px + Math.cos(a) * 18,
-          y: this.py + Math.sin(a) * 18,
-          vx: Math.cos(a) * s.bulletSpeed,
-          vy: Math.sin(a) * s.bulletSpeed,
-          r: s.bulletR * (crit ? 1.35 : 1),
-          dmg: s.damage * (crit ? 2.4 : 1) * dmgMul,
-          pierce: s.pierce + (this.cheat ? 3 : 0) + (storming ? 99 : 0),
+        this.spawnBullet(
+          this.px + Math.cos(a) * 18,
+          this.py + Math.sin(a) * 18,
+          Math.cos(a) * s.bulletSpeed,
+          Math.sin(a) * s.bulletSpeed,
+          s.bulletR * (crit ? 1.35 : 1),
+          s.damage * (crit ? 2.4 : 1) * dmgMul,
+          s.pierce + (this.cheat ? 3 : 0) + (storming ? 99 : 0),
           crit,
-          life: 1.5,
-          hit: new Set(),
-          trail: [],
-          bounce: s.ricochet + (storming && this.tier >= 2 ? 1 : 0),
-          fuel: s.homing > 0 ? s.homingFuel : 0,
-        });
+          1.5,
+          s.ricochet + (storming && this.tier >= 2 ? 1 : 0),
+          s.homing > 0 ? s.homingFuel : 0,
+          i >= n - this.ench('barrage') ? '#ff2f8e' : undefined,
+        );
       }
       this.muzzle = 1;
       this.recoil = 3.5;
@@ -2572,12 +3128,8 @@ export class Game {
     const c = this.core;
     this.overActive = 0.6;
     // Short punchy freeze — no long slow-mo drag.
-    this.timeScale = 0.42;
-    this.timeScaleRecovery = 7;
     this.iframe = Math.max(this.iframe, 0.7);
-    this.flash = 0.85;
-    this.shake = this.shakeEnabled && !this.reduceMotion ? 26 : 0;
-    this.hitStop = Math.max(this.hitStop, 0.06);
+    this.applyFeel(FEEL.overdrive);
     sfx.boom(true);
     sfx.upgrade();
     this.addText(this.px, this.py - 44, `${c.name}${this.tier > 1 ? ` T${this.tier}` : ''}!`, c.color, 34);
@@ -2604,7 +3156,7 @@ export class Game {
     const r = (150 + this.tier * 30) * (this.tier >= 3 ? 1.6 : 1);
     const spots: Vec[] = [];
     // find densest enemy clusters, fall back to player front
-    const live = this.enemies.filter((e) => e.spawnDelay <= 0);
+    const live = this.enemies.filter((e) => !e.dead && e.spawnDelay <= 0);
     for (let n = 0; n < count; n++) {
       let best: Vec | null = null;
       let bestScore = -1;
@@ -2626,7 +3178,7 @@ export class Game {
   private castPhaseBlade() {
     const targets = (this.tier >= 2 ? 8 : 5) + Math.floor(this.stats.dashstrike * 0.5);
     const dmg = this.stats.damage * (3.2 + this.tier * 1.1) + 40;
-    const live = this.enemies.filter((e) => e.spawnDelay <= 0);
+    const live = this.enemies.filter((e) => !e.dead && e.spawnDelay <= 0);
     live.sort((a, b) => Math.hypot(a.x - this.px, a.y - this.py) - Math.hypot(b.x - this.px, b.y - this.py));
     const hitList = live.slice(0, targets);
     let cx = this.px;
@@ -2657,7 +3209,7 @@ export class Game {
   /* ---------- CORE: 弹幕风暴 ---------- */
   private castBulletStorm() {
     this.stormTime = this.tier >= 2 ? 8 : 5;
-    this.addText(this.px, this.py - 70, '弹幕风暴!', '#38f8d4', 24);
+    this.addText(this.W / 2, this.H * 0.3, '弹幕风暴!', '#38f8d4', 24);
     for (let i = 0; i < 40; i++) {
       const a = Math.random() * TAU;
       this.addParticle(this.px, this.py, Math.cos(a) * rand(120, 380), Math.sin(a) * rand(120, 380), 0.5, rand(2, 5), '#38f8d4', 'spark');
@@ -2669,7 +3221,7 @@ export class Game {
     const cost = Math.floor(this.hp * 0.15);
     if (!this.cheat) this.hp = Math.max(1, this.hp - cost);
     this.bloodTime = 6;
-    this.addText(this.px, this.py - 70, `献祭 ${cost}`, '#e11d48', 22);
+    this.addText(this.W / 2, this.H * 0.3, `献祭 ${cost}`, '#e11d48', 22);
     for (let i = 0; i < 46; i++) {
       const a = Math.random() * TAU;
       this.addParticle(this.px, this.py, Math.cos(a) * rand(80, 300), Math.sin(a) * rand(80, 300), 0.6, rand(2, 6), '#e11d48', 'spark');
@@ -2682,7 +3234,7 @@ export class Game {
     this.chronoDamageTaken = 0;
     for (const e of this.enemies) e.slow = Math.max(e.slow, this.chronoTime);
     for (let r = 0; r < 3; r++) this.ringBurst(this.px, this.py, '#8b5cf6', 160 + r * 120);
-    this.addText(this.px, this.py - 70, '时域展开!', '#8b5cf6', 24);
+    this.addText(this.W / 2, this.H * 0.3, '时域展开!', '#8b5cf6', 24);
   }
 
   /** per-frame core upkeep */
@@ -2696,7 +3248,7 @@ export class Game {
       s.t += dt;
       const pullR = s.r;
       for (const e of this.enemies) {
-        if (e.spawnDelay > 0) continue;
+        if (e.dead || e.spawnDelay > 0) continue;
         const dx = s.x - e.x;
         const dy = s.y - e.y;
         const d = Math.hypot(dx, dy) || 1;
@@ -2718,7 +3270,7 @@ export class Game {
         this.explosionFriendly(s.x, s.y, blastR, dmg);
         this.ringBurst(s.x, s.y, '#ffffff', blastR);
         this.shake = this.shakeEnabled && !this.reduceMotion ? Math.max(this.shake, 20) : this.shake;
-        this.hitStop = Math.max(this.hitStop, 0.05);
+        this.applyFeel({ hitStop: 0.05, priority: true });
         sfx.boom(true);
         if (this.tier >= 2) {
           this.zones.push({ x: s.x, y: s.y, r: blastR * 0.7, life: 4, maxLife: 4, dps: this.stats.damage * 2.2, color: '#c084fc', slow: 0.2 });
@@ -2732,11 +3284,16 @@ export class Game {
       const z = this.zones[i];
       z.life -= dt;
       if (z.life <= 0) { this.zones.splice(i, 1); continue; }
-      for (const e of [...this.enemies]) {
-        if (e.spawnDelay > 0) continue;
+      const zn = this.enemies.length;
+      for (let k = 0; k < zn; k++) {
+        const e = this.enemies[k];
+        if (e.dead || e.spawnDelay > 0) continue;
         if (Math.hypot(e.x - z.x, e.y - z.y) < z.r + e.r) {
-          this.damageEnemy(e, z.dps * dt, e.x, e.y, false, 0, false);
+          if (z.dps > 0) this.damageEnemy(e, z.dps * dt, e.x, e.y, false, 0, false);
           if (z.slow > 0) e.slow = Math.max(e.slow, z.slow);
+          if (z.slowMul !== undefined) {
+            this.relicEnemyEffect(e).slow = Math.max(this.relicEnemyEffect(e).slow, dt * 2.5);
+          }
         }
       }
       if (Math.random() < dt * 14) {
@@ -2752,13 +3309,13 @@ export class Game {
         // rotating barrage ring
         if (Math.random() < dt * 18) {
           const a = this.spiralAngle;
-          this.bullets.push({
-            x: this.px + Math.cos(a) * 40, y: this.py + Math.sin(a) * 40,
-            vx: Math.cos(a) * this.stats.bulletSpeed * 0.9,
-            vy: Math.sin(a) * this.stats.bulletSpeed * 0.9,
-            r: this.stats.bulletR, dmg: this.stats.damage * 0.8,
-            pierce: 2, crit: false, life: 1.1, hit: new Set(), trail: [], bounce: 1,
-          });
+          this.spawnBullet(
+            this.px + Math.cos(a) * 40, this.py + Math.sin(a) * 40,
+            Math.cos(a) * this.stats.bulletSpeed * 0.9,
+            Math.sin(a) * this.stats.bulletSpeed * 0.9,
+            this.stats.bulletR, this.stats.damage * 0.8,
+            2, false, 1.1, 1,
+          );
         }
       }
       if (Math.random() < dt * 20) {
@@ -2772,8 +3329,10 @@ export class Game {
       this.bloodTime -= dt;
       const r = 118 * (this.tier >= 2 ? 1.4 : 1);
       const dps = this.stats.damage * (3.2 + this.tier * 0.9);
-      for (const e of [...this.enemies]) {
-        if (e.spawnDelay > 0) continue;
+      const bn = this.enemies.length;
+      for (let k = 0; k < bn; k++) {
+        const e = this.enemies[k];
+        if (e.dead || e.spawnDelay > 0) continue;
         if (Math.hypot(e.x - this.px, e.y - this.py) < r + e.r) {
           this.damageEnemy(e, dps * dt, e.x, e.y, false, 0, false);
           if (this.tier >= 2) e.slow = Math.max(e.slow, 0.35);
@@ -2833,7 +3392,7 @@ export class Game {
     let best: Enemy | null = null;
     let bd = maxD * maxD;
     for (const e of this.enemies) {
-      if (e.spawnDelay > 0) continue;
+      if (e.dead || e.spawnDelay > 0) continue;
       const d = (e.x - x) ** 2 + (e.y - y) ** 2;
       if (d < bd) { bd = d; best = e; }
     }
@@ -2866,6 +3425,7 @@ export class Game {
           return;
         }
         this.addText(this.W / 2, this.H * 0.42, '区域清除!', '#7ef9e0', 34);
+        sfx.waveComplete();
         // ══════════ 元素附魔：第 2 波起每 3 波触发附魔选择 ══════════
         if (this.wave >= 2 && this.wave % 3 === 2) {
           this.offerEnchant();
@@ -2926,6 +3486,7 @@ export class Game {
   applyRelic(id: string) {
     if (!this.relics.includes(id)) {
       this.relics.push(id);
+      this.hudCollectionsDirty = true;
       const r = RELIC_MAP[id];
       if (r) {
         this.addText(this.W / 2, this.H * 0.35, `获得遗物 · ${r.name}`, r.color, 28);
@@ -2945,60 +3506,43 @@ export class Game {
     if ((this.levels[u.id] ?? 0) >= u.max) return false;
     if (u.weapons && !u.weapons.includes(this.weapon.kind)) return false;
     if (u.requires && !u.requires.every((id) => (this.levels[id] ?? 0) > 0)) return false;
-    return true;
+    return canUnlock(u.id, this.unlockedTalents, this.weapon.kind);
   }
 
-  private offerUpgrades(refreshShop = true) {
+  /**
+   * 波间奖励入口。遗物波仍走遗物三选一，其余情况一律发天赋点并打开星盘。
+   * 星盘界面同时承载黑市商店，所以这里照旧刷新一次商品。
+   */
+  private offerUpgrades() {
     if (this.wave > 0 && this.wave % 5 === 0 && !this.relicGrantedWaves.has(this.wave)) {
       this.offerRelic();
       return;
     }
     this.relicOffers = [];
-    const avail = UPGRADES.filter((u) => this.isUpgradeLegal(u));
-    const chosen: Upgrade[] = [];
-    const roots = avail.filter((u) => u.layer === 'root');
-    const deepens = avail.filter((u) => u.layer === 'deepen');
-    const universals = avail.filter((u) => u.layer === 'universal');
-    const activeRootCount = UPGRADES.filter((u) => u.layer === 'root' && (this.levels[u.id] ?? 0) > 0).length;
-    const take = (arr: Upgrade[]) => {
-      if (chosen.length >= 3) return;
-      const candidates = arr.filter((u) => !chosen.some((c) => c.id === u.id));
-      if (candidates.length) chosen.push(pick(candidates));
-    };
-    // ══════════ 精品抽卡：每 4 波一次，深化卡优先双抽，防止后期抽卡疲劳 ══════════
-    const premium = this.wave > 0 && this.wave % 4 === 0;
-    // One card continues a chosen path whenever possible.
-    take(deepens);
-    if (premium) take(deepens);
-    // ══════════ 同频加成：本命武器流派根节点优先展示（出现率翻倍）══════════
-    if (this.synergy === 'synced' && activeRootCount < 2) {
-      const weaponRoots = roots.filter((u) => u.weapons?.includes(this.weapon.kind));
-      take(weaponRoots);
-      if (this.wave % 2 === 0) take(weaponRoots);
+    this.draftOffers = [];
+    // 首领波多给 1 点，作为硬仗的额外回报
+    const gainedTalentPoints = this.waveMode === 'boss' ? 2 : 1;
+    this.talentPoints += gainedTalentPoints;
+    if (this.relics.includes('resonance_loop')) {
+      for (let i = 0; i < gainedTalentPoints; i++) this.strengthenRandomOwnedUpgrade();
     }
-    // Limit the number of half-built paths. Early drafts still offer a clear root.
-    if (activeRootCount < 2) take(roots);
-    // One stable universal option keeps a run recoverable.
-    take(universals);
-    // Fill remaining slots from legal options only.
-    while (chosen.length < 3) {
-      const left = avail.filter((u) => !chosen.some((c) => c.id === u.id));
-      if (!left.length) break;
-      take(left);
-    }
-    if (chosen.length === 0) chosen.push(UPGRADES.find((u) => u.id === 'veteran')!);
-    this.draftOffers = chosen;
+    this.hud.talentPoints = this.talentPoints;
     // Sync enchant icons to HUD
     this.hud.enchantIcons = Object.entries(this.enchants)
       .filter(([_, lvl]) => lvl > 0)
       .map(([id]) => ENCHANT_MAP[id]?.icon ?? '?');
-    if (refreshShop) this.shopOffers = this.makeShopOffers();
-    this.cb.onUpgrades(chosen, this.shopOffers);
-    this.setState('upgrade');
+    this.shopOffers = this.makeShopOffers();
+    // 空升级数组 + 商店数据：UI 只消费商店部分，抽卡面板已被星盘取代
+    this.cb.onUpgrades([], this.shopOffers);
+    // 打开星盘 = 本波"升级"了：一声上扬音把奖励时刻标出来
+    sfx.levelUp();
+    this.setState('talent');
+    this.cb.onTalent?.();
   }
 
+  /** 重抽只刷新黑市商品，天赋点不受影响 */
   rerollUpgrades() {
-    if (this.state !== 'upgrade') return;
+    if (this.state !== 'talent') return;
     const cost = this.getRerollCost();
     if (this.gold < cost) {
       this.addText(this.W / 2, this.H * 0.34, '金币不足', '#ff5f7e', 18);
@@ -3006,13 +3550,18 @@ export class Game {
       return;
     }
     this.gold -= cost;
+    // 幸运骰核：免费重抽只在每波第一次生效，消费后置位
+    if (cost === 0) this.freeRerollUsed = true;
     if (this.rerolls > 0) this.rerolls--;
     this.rerollCount++;
     sfx.click();
-    this.offerUpgrades(false);
+    this.shopOffers = this.makeShopOffers();
+    this.cb.onUpgrades([], this.shopOffers);
   }
 
   private getRerollCost() {
+    // 幸运骰核：本波第一次重抽免费
+    if (this.relics.includes('lucky_die') && !this.freeRerollUsed) return 0;
     return Math.max(5, Math.round(22 + this.wave * 5 + this.rerollCount * 18 - this.rerolls * 12));
   }
 
@@ -3020,10 +3569,10 @@ export class Game {
     const offers: ShopOffer[] = [];
     const base = 18 + this.wave * 4;
     const statPool: ShopOffer[] = [
-      { id: 'stat:damage', title: '弹头校准', desc: '本局伤害 +8%', cost: base + 10, icon: 'DMG', color: '#ff8a3d', kind: 'stat' },
-      { id: 'stat:fire', title: '枪机润滑', desc: '射速 +9%', cost: base + 8, icon: 'FR', color: '#38f8d4', kind: 'stat' },
-      { id: 'stat:speed', title: '推进调优', desc: '移动速度 +7%', cost: base + 6, icon: 'SPD', color: '#facc15', kind: 'stat' },
-      { id: 'stat:maxhp', title: '护甲扩容', desc: '生命上限 +14 并回复', cost: base + 8, icon: 'HP', color: '#ff5f7e', kind: 'stat' },
+      { id: 'stat:damage', title: '输出校准', desc: '本局伤害 +8%', cost: base + 10, icon: '⚔', color: '#ff8a3d', kind: 'stat', preview: `伤害 ${Math.round(this.stats.damage)} → ${Math.round(this.stats.damage * 1.08)}` },
+      { id: 'stat:fire', title: '攻击调校', desc: '攻击频率 +9%', cost: base + 8, icon: '⏩', color: '#38f8d4', kind: 'stat', preview: `射速 ${this.stats.fireRate.toFixed(1)} → ${(this.stats.fireRate * 1.09).toFixed(1)}` },
+      { id: 'stat:speed', title: '推进调优', desc: '移动速度 +7%', cost: base + 6, icon: '💨', color: '#facc15', kind: 'stat', preview: `移速 ${Math.round(this.stats.speed)} → ${Math.round(this.stats.speed * 1.07)}` },
+      { id: 'stat:maxhp', title: '护甲扩容', desc: '生命上限 +14 并回复', cost: base + 8, icon: '❤', color: '#ff5f7e', kind: 'stat', preview: `生命上限 ${Math.round(this.maxHp)} → ${Math.round(this.maxHp) + 14}` },
     ];
     offers.push(pick(statPool));
 
@@ -3033,7 +3582,7 @@ export class Game {
       offers.push({
         id: `skill:${skill.id}`,
         title: skill.name,
-        desc: `购买 1 层：${skill.desc}`,
+        desc: `安装改装：${skill.desc}`,
         cost: Math.round(base + (skill.rarity === 'epic' ? 44 : skill.rarity === 'rare' ? 28 : 18)),
         icon: skill.icon,
         color: skill.color,
@@ -3042,9 +3591,9 @@ export class Game {
     }
 
     const statusPool: ShopOffer[] = [
-      { id: 'status:heal', title: '急救注射', desc: '立即回复 45 生命', cost: Math.max(12, base - 2), icon: 'MED', color: '#4ade80', kind: 'status' },
-      { id: 'status:ult', title: '超载电池', desc: '超载充能 +45%', cost: base + 16, icon: 'ULT', color: '#7ef9e0', kind: 'status' },
-      { id: 'status:reroll', title: '黑市情报', desc: '下次重抽费用 -35%', cost: base + 4, icon: 'INFO', color: '#c084fc', kind: 'status' },
+      { id: 'status:heal', title: '急救注射', desc: '立即回复 45 生命', cost: Math.max(12, base - 2), icon: '💊', color: '#4ade80', kind: 'status' },
+      { id: 'status:ult', title: '超载电池', desc: '超载充能 +45%', cost: base + 16, icon: '⚡', color: '#7ef9e0', kind: 'status' },
+      { id: 'status:reroll', title: '黑市情报', desc: '重抽涨价计数 -2（最低 -2）；单次费用最低 5 金币', cost: base + 4, icon: '📋', color: '#c084fc', kind: 'status' },
     ];
     offers.push(pick(statusPool));
 
@@ -3052,9 +3601,9 @@ export class Game {
       offers.push({
         id: 'risk:blood',
         title: '深渊契约',
-        desc: '损失 18 生命，立刻获得史诗倾向强化',
+        desc: '损失 18 生命（至少保留 1），随机安装有效改装（优先史诗），核心技充能 +30%',
         cost: Math.round(base * 0.55),
-        icon: 'RISK',
+        icon: '☠',
         color: '#ff2e63',
         kind: 'risk',
       });
@@ -3063,9 +3612,13 @@ export class Game {
   }
 
   buyShop(id: string) {
-    if (this.state !== 'upgrade') return;
+    if (this.state !== 'talent') return;
     const offer = this.shopOffers.find((o) => o.id === id);
     if (!offer || offer.sold) return;
+    if (offer.id.startsWith('skill:')) {
+      const upgrade = UPGRADES.find(u => u.id === offer.id.slice(6));
+      if (!upgrade || !this.isUpgradeLegal(upgrade)) return;
+    }
     if (this.gold < offer.cost) {
       this.addText(this.W / 2, this.H * 0.34, '金币不足', '#ff5f7e', 18);
       sfx.hurt();
@@ -3092,7 +3645,7 @@ export class Game {
     }
     this.flash = Math.max(this.flash, 0.25);
     sfx.upgrade();
-    this.cb.onUpgrades(this.draftOffers, this.shopOffers);
+    this.cb.onUpgrades([], this.shopOffers);
   }
 
   applyUpgrade(id: string) {
@@ -3111,20 +3664,43 @@ export class Game {
     this.nextWave();
   }
 
+  /**
+   * 伤害类乘法加成的递减包装：返回打过折的实际乘数并累加层数。
+   * 第 n 次拿伤害加成时，超出 1 的部分只剩 0.85^n，堆叠越多边际越薄。
+   */
+  private dmgBoost(mul: number): number {
+    const v = 1 + (mul - 1) * Math.pow(DMG_STACK_DECAY, this.dmgStacks);
+    this.dmgStacks++;
+    return v;
+  }
+
+  /** 攻速类乘法加成的递减包装，同 dmgBoost，衰减系数同为 0.85^n */
+  private rateBoost(mul: number): number {
+    const v = 1 + (mul - 1) * Math.pow(RATE_STACK_DECAY, this.rateStacks);
+    this.rateStacks++;
+    return v;
+  }
+
   private applyUpgradeEffect(id: string) {
     const upg = UPGRADES.find((u) => u.id === id);
-    if (!upg || (this.levels[id] ?? 0) >= upg.max) return;
+    // 星盘新增的 t_ 节点不在 UPGRADES 里，只走下面的 switch，不参与抽卡层级/共鸣判定
+    if (!upg && !TALENT_MAP[id]) return;
+    if (upg && (this.levels[id] ?? 0) >= upg.max) return;
     const s = this.stats;
+    const talentNode = TALENT_MAP[id];
+    if (talentNode && (this.unlockedTalents.has(id) || !supportsWeapon(talentNode, this.weapon.kind))) return;
+    if (upg?.weapons && !upg.weapons.includes(this.weapon.kind)) return;
     this.levels[id] = (this.levels[id] ?? 0) + 1;
+    this.hudCollectionsDirty = true;
     // Core resonance is tag-driven. The same core can resonate with a valid
     // melee / shotgun / rifle build without surfacing dead choices.
-    if (upg.tags.some((tag) => this.core.effectTypes.includes(tag))) {
+    if (upg && upg.tags.some((tag) => this.core.effectTypes.includes(tag))) {
       this.resonance++;
       const nt = coreTier(this.resonance);
       if (nt !== this.tier) {
         this.tier = nt;
         this.addText(this.W / 2, this.H * 0.3, `核心进阶 T${nt} · ${this.core.name}`, this.core.color, 30);
-        this.flash = Math.max(this.flash, 0.6);
+        this.flash = Math.max(this.flash, 0.35);
         this.shake = this.shakeEnabled && !this.reduceMotion ? Math.max(this.shake, 18) : this.shake;
         sfx.streak();
         for (let i = 0; i < 60; i++) {
@@ -3135,13 +3711,34 @@ export class Game {
         this.addText(this.px, this.py - 50, `共鸣 +1 (${this.resonance})`, this.core.color, 18);
       }
       // Resonant picks always add a small, visible baseline payoff.
-      s.damage *= 1.05;
+      s.damage *= this.dmgBoost(1.05);
     }
     // Synced core×weapon: this weapon's own path mods hit 8% harder.
-    if (this.synergy === 'synced' && upg.weapons?.includes(this.weapon.kind)) {
-      s.damage *= 1.08;
+    if (this.synergy === 'synced' && upg?.weapons?.includes(this.weapon.kind)) {
+      s.damage *= this.dmgBoost(1.08);
     }
     switch (id) {
+      // ---- 天赋星盘填充节点 ----
+      // 小额加成不走 dmgStacks/rateStacks 递减：数值本身很小，且已经用天赋点买过一次单，不再重复收税
+      case 't_origin': this.maxHp += 5; this.hp = Math.min(this.maxHp, this.hp + 5); break;
+      case 't_hp1': this.maxHp += 8; this.hp = Math.min(this.maxHp, this.hp + 8); break;
+      case 't_speed1': s.speed *= 1.03; break;
+      case 't_crit1': s.crit += 0.03; break;
+      case 't_sustain1': s.lifesteal += 0.02; break;
+
+      // ---- 星盘终节点（keystone）：大额加成照旧走递减 ----
+      case 't_key_blade': s.meleeExtraSwings += 1; s.fireRate *= this.rateBoost(1.15); break;
+      case 't_key_shot': s.shotgunPellets += 3; s.shotgunSpread *= 0.85; break;
+      case 't_key_rifle': s.pierce += 2; s.damage *= this.dmgBoost(1.20); break;
+      case 't_key_laser': s.laserBeams += 1; s.laserDuration *= 1.30; break;
+      case 't_key_universal':
+        s.orbit += 1; s.aura += 1;
+        this.maxHp += 20; this.hp = Math.min(this.maxHp, this.hp + 20); break;
+      case 't_key_glass':
+        s.damage *= this.dmgBoost(1.35);
+        this.maxHp = Math.max(30, this.maxHp - 20);
+        this.hp = Math.min(this.hp, this.maxHp); break;
+
       // ---- Universal ----
       case 'hp': this.maxHp += 30; this.hp = Math.min(this.maxHp, this.hp + 30); break;
       case 'speed': {
@@ -3154,10 +3751,11 @@ export class Game {
       case 'orbit': s.orbit += 1; break;
       case 'overcharge': s.overcharge += 1; break;
       case 'timewarp': s.timewarp = 1; break;
+      case 'aura': s.aura += 1; break;
 
       // ---- Blade root paths (unlock the mechanic + baseline boost) ----
-      case 'path_tempo': s.fireRate *= 1.25; s.meleeSpinWave = 1; break;
-      case 'tempo_deepen1': s.fireRate *= 1.20; s.bladeSustain += 0.02; break;
+      case 'path_tempo': s.fireRate *= this.rateBoost(1.25); s.meleeSpinWave = 1; break;
+      case 'tempo_deepen1': s.fireRate *= this.rateBoost(1.20); s.bladeSustain += 0.02; break;
       case 'tempo_deepen2': s.meleeReach *= 1.35; s.meleeSpinWave = 1; break;
 
       case 'path_guard': s.meleeGuard = 1; break;
@@ -3180,16 +3778,16 @@ export class Game {
       // ---- Shotgun root paths ----
       case 'path_barrage': s.shotgunPellets += 3; s.shotgunSpread *= 0.85; break;
       case 'barrage_deepen1': s.chain = 1; s.chainPower += 0; break;
-      case 'barrage_deepen2': s.shotgunBreach = 1; s.damage *= 1.10; break;
+      case 'barrage_deepen2': s.shotgunBreach = 1; s.damage *= this.dmgBoost(1.10); break;
 
       case 'path_pointblank': s.shotgunPointBlank = 1; break;
       case 'pointblank_deepen1': s.shotgunBreach = 1; break;
       case 'pointblank_deepen2': s.lifestealBurst += 0.15; break;
 
       // ---- Shotgun pump path ----
-      case 'path_pump': s.fireRate *= 1.35; break;
+      case 'path_pump': s.fireRate *= this.rateBoost(1.35); break;
       case 'pump_deepen1': s.shotgunVolley = 1; break;
-      case 'pump_deepen2': s.fireRate *= 1.30; s.speed *= 1.15; break;
+      case 'pump_deepen2': s.fireRate *= this.rateBoost(1.30); s.speed *= 1.15; break;
 
       // ---- Laser paths ----
       case 'path_prism': s.laserBeams += 1; s.laserBeamDmg *= 0.75; break;
@@ -3210,23 +3808,23 @@ export class Game {
 
       case 'path_slug': s.shotgunSlug = 1; break;
       case 'slug_deepen1': s.shotgunSlugPierce = 99; s.shotgunSlugDmg *= 1.5; break;
-      case 'slug_deepen2': s.shotgunBreach = 1; s.damage *= 1.08; break;
+      case 'slug_deepen2': s.shotgunBreach = 1; s.damage *= this.dmgBoost(1.08); break;
 
       // ---- Rifle root paths ----
       case 'path_guided': s.homing = 1; s.damage *= 0.88; break;
       case 'guided_deepen1': s.rifleSeeker = 1; break;
-      case 'guided_deepen2': s.homingFuel = 0.72; s.homingTurn = 1.4; s.damage *= 1.14; break;
+      case 'guided_deepen2': s.homingFuel = 0.72; s.homingTurn = 1.4; s.damage *= this.dmgBoost(1.14); break;
 
       case 'path_chain': s.chain = 1; s.chainPower += 1; break;
       case 'chain_deepen1': s.chainPower += 2; break;
       case 'chain_deepen2': s.chainPower += 1; s.frost += 1; break;
 
-      case 'path_ricochet': s.ricochet = 2; s.damage *= 1.15; break;
+      case 'path_ricochet': s.ricochet = 2; s.damage *= this.dmgBoost(1.15); break;
       case 'ricochet_deepen1': s.pierce += 2; break;
-      case 'ricochet_deepen2': s.ricochet = 4; s.damage *= 1.10; break;
+      case 'ricochet_deepen2': s.ricochet = 4; s.damage *= this.dmgBoost(1.10); break;
 
-      case 'path_rate': s.fireRate *= 1.30; s.bulletSpeed *= 1.20; break;
-      case 'rate_deepen1': s.fireRate *= 1.20; break;
+      case 'path_rate': s.fireRate *= this.rateBoost(1.30); s.bulletSpeed *= 1.20; break;
+      case 'rate_deepen1': s.fireRate *= this.rateBoost(1.20); break;
       case 'rate_deepen2': s.crit += 0.15; break;
 
       // ---- Fallback ----
@@ -3237,10 +3835,19 @@ export class Game {
         s.damage *= 1 + 0.12 * f;
         s.fireRate *= 1 + 0.06 * f;
         s.speed *= 1 + 0.04 * f;
+        // 自带 0.85^n 递减，不再叠加全局递减，但仍占用层数预算
+        this.dmgStacks++;
+        this.rateStacks++;
         this.maxHp += 8;
         this.hp = Math.min(this.maxHp, this.hp + 16);
         break;
       }
+    }
+    if (talentNode) {
+      this.unlockedTalents.add(id);
+      for (const offer of this.shopOffers) if (offer.id === `skill:${id}`) offer.sold = true;
+      this.cb.onTalent?.();
+      if (this.state === 'talent') this.cb.onUpgrades([], this.shopOffers);
     }
     this.checkSynergies();
   }
@@ -3282,6 +3889,7 @@ export class Game {
   private activateSynergy(name: string, color: string, apply: () => void) {
     if (this.activeSynergies.has(name)) return;
     this.activeSynergies.add(name);
+    this.hudCollectionsDirty = true;
     apply();
     this.addText(this.W / 2, this.H * 0.26, `羁绊激活 · ${name}`, color, 28);
     this.flash = Math.max(this.flash, 0.5);
@@ -3298,7 +3906,13 @@ export class Game {
   private updateEnemies(dt: number) {
     for (let i = this.enemies.length - 1; i >= 0; i--) {
       const e = this.enemies[i];
-      e.flash = Math.max(0, e.flash - dt * 4);
+      if (e.dead) continue;
+      const relicEffect = this.relicEnemyEffects.get(e.id);
+      if (relicEffect) {
+        relicEffect.slow = Math.max(0, relicEffect.slow - dt);
+        relicEffect.orbitCd = Math.max(0, relicEffect.orbitCd - dt);
+        if (!relicEffect.marked && relicEffect.slow <= 0 && relicEffect.orbitCd <= 0) this.relicEnemyEffects.delete(e.id);
+      }
       e.slow = Math.max(0, e.slow - dt);
       e.invuln = Math.max(0, e.invuln - dt);
       e.mutTimer -= dt;
@@ -3338,9 +3952,30 @@ export class Game {
       const dist = Math.hypot(dx, dy) || 1;
       const nx = dx / dist;
       const ny = dy / dist;
-      const slowMul = e.slow > 0 ? 1 - 0.25 * this.stats.frost : 1;
+      let moveDx = dx;
+      let moveDy = dy;
+      if (e.kind === 'runner' || (e.kind === 'charger' && e.stage === 1)) {
+        const playerToEnemy = Math.atan2(e.y - this.py, e.x - this.px);
+        const targetAngle = playerToEnemy + e.flankSide * e.flankAngle;
+        const targetX = this.px + Math.cos(targetAngle) * e.flankRange;
+        const targetY = this.py + Math.sin(targetAngle) * e.flankRange;
+        moveDx = targetX - e.x;
+        moveDy = targetY - e.y;
+      } else if (e.kind === 'sniper' || e.kind === 'bomber') {
+        if (dist < 250) e.rangeHold = true;
+        else if (dist > 350) e.rangeHold = false;
+        if (e.rangeHold) moveDx = moveDy = 0;
+      }
+      const moveDist = Math.hypot(moveDx, moveDy);
+      const moveNx = moveDist > 0.001 ? moveDx / moveDist : 0;
+      const moveNy = moveDist > 0.001 ? moveDy / moveDist : 0;
+      const slowMul = relicEffect?.slow && relicEffect.slow > 0
+        ? 0.5
+        : e.slow > 0 ? 1 - 0.25 * this.stats.frost : 1;
       let ax = 0;
       let ay = 0;
+      // 冲刺类敌人的速度上限覆盖（0 = 不覆盖，走常规 speed×狂暴 计算）
+      let dashCap = 0;
 
       // Hazard is not only negative: enemies inside are overcharged and slowly break down.
       if (this.hazard && Math.hypot(e.x - this.hazard.x, e.y - this.hazard.y) < this.hazard.r + e.r) {
@@ -3349,7 +3984,7 @@ export class Game {
         if (Math.random() < dt * 6) this.addParticle(e.x, e.y, rand(-40,40), rand(-40,40), 0.25, rand(1.5,3), '#ffd166', 'spark');
         if (e.hp <= 0 && !e.dead) {
           e.dead = true;
-          this.killEnemy(e, i, true);
+          this.killEnemy(e, true);
           continue;
         }
       }
@@ -3359,9 +3994,9 @@ export class Game {
           ax = nx; ay = ny;
           break;
         case 'runner': {
-          const perp = Math.sin(e.wobble * 0.9) * 0.55;
-          ax = nx + -ny * perp;
-          ay = ny + nx * perp;
+          const perp = Math.sin(e.wobble * 0.9) * 0.25;
+          ax = moveNx + -moveNy * perp;
+          ay = moveNy + moveNx * perp;
           break;
         }
         case 'shooter': {
@@ -3377,11 +4012,11 @@ export class Game {
           break;
         }
         case 'tank':
-          ax = nx; ay = ny;
+          ax = moveNx; ay = moveNy;
           break;
         case 'splitter':
-          ax = nx + -ny * Math.sin(e.wobble * 0.7) * 0.3;
-          ay = ny + nx * Math.sin(e.wobble * 0.7) * 0.3;
+          ax = moveNx + -moveNy * Math.sin(e.wobble * 0.7) * 0.3;
+          ay = moveNy + moveNx * Math.sin(e.wobble * 0.7) * 0.3;
           break;
         case 'shielder': {
           // advances slowly, shield always faces the player
@@ -3391,21 +4026,19 @@ export class Game {
         }
         case 'sniper': {
           // keeps distance, charges a telegraphed beam
-          const ideal = 330;
-          const push = dist > ideal + 50 ? 0.8 : dist < ideal - 50 ? -1 : 0;
-          ax = nx * push + -ny * 0.25;
-          ay = ny * push + nx * 0.25;
+          ax = moveNx;
+          ay = moveNy;
           e.fuse -= dt;
           if (e.fuse > 0 && e.fuse < 0.9) e.phase = Math.atan2(dy, dx); // lock aim late
           if (e.fuse <= 0) {
             e.fuse = rand(2.4, 3.4);
             const a = e.phase;
-            this.ebullets.push({
-              x: e.x + Math.cos(a) * (e.r + 6),
-              y: e.y + Math.sin(a) * (e.r + 6),
-              vx: Math.cos(a) * 640, vy: Math.sin(a) * 640,
-              r: 6, dmg: e.damage, life: 3, color: '#f472b6',
-            });
+            this.spawnEnemyBullet(
+              e.x + Math.cos(a) * (e.r + 6),
+              e.y + Math.sin(a) * (e.r + 6),
+              Math.cos(a) * 640, Math.sin(a) * 640,
+              6, e.damage, 3, '#f472b6', 'sniper',
+            );
             this.shake = this.shakeEnabled && !this.reduceMotion ? Math.max(this.shake, 4) : this.shake;
             sfx.hazard();
           }
@@ -3423,7 +4056,7 @@ export class Game {
             const R = 190;
             let healed = 0;
             for (const o of this.enemies) {
-              if (o === e || o.spawnDelay > 0 || o.hp >= o.maxHp) continue;
+              if (o === e || o.dead || o.spawnDelay > 0 || o.hp >= o.maxHp) continue;
               if (Math.hypot(o.x - e.x, o.y - e.y) < R) {
                 o.hp = Math.min(o.maxHp, o.hp + o.maxHp * 0.14);
                 healed++;
@@ -3438,8 +4071,80 @@ export class Game {
           }
           break;
         }
+        case 'charger': {
+          // 状态机：1 追踪 → 2 蓄力锁向 → 3 直线冲刺 → 4 硬直 → 冷却回到 1
+          if (e.stage === 1) {
+            ax = moveNx; ay = moveNy;
+            e.fireTimer -= dt;
+            if (e.fireTimer <= 0 && dist < 340) {
+              e.stage = 2;
+              e.fuse = 0.8;
+              e.phase = Math.atan2(dy, dx); // 蓄力瞬间锁定朝向
+              this.telegraphs.push({
+                id: this.propId++, kind: 'line', x: e.x, y: e.y,
+                angle: e.phase, length: 420, width: 26, radius: 0,
+                life: 0.8, maxLife: 0.8, color: '#fbbf24',
+              });
+              sfx.hazard();
+            }
+          } else if (e.stage === 2) {
+            // 蓄力：近乎停住，给玩家侧移窗口
+            dashCap = e.speed * 0.08;
+            e.fuse -= dt;
+            if (e.fuse <= 0) { e.stage = 3; e.fuse = 0.55; }
+          } else if (e.stage === 3) {
+            // 冲刺：固定 430，不吃狂暴/狂怒倍率，保证预警线可信
+            dashCap = 430;
+            ax = Math.cos(e.phase); ay = Math.sin(e.phase);
+            e.fuse -= dt;
+            if (e.fuse <= 0) { e.stage = 4; e.fuse = 1; }
+          } else {
+            // 硬直：惩罚窗口，速度大减
+            dashCap = e.speed * 0.25;
+            e.fuse -= dt;
+            if (e.fuse <= 0) { e.stage = 1; e.fireTimer = 2.5; }
+          }
+          break;
+        }
+        case 'nest': {
+          // 低速游走远离玩家，周期孵化杂兵
+          const drift = Math.sin(e.wobble * 0.5) * 0.4;
+          ax = -nx * 0.8 + -ny * drift;
+          ay = -ny * 0.8 + nx * drift;
+          e.fireTimer -= dt;
+          if (e.fireTimer <= 0) {
+            e.fireTimer = 3.5;
+            // 同屏子体上限 6：孵化时实时统计，避免死亡回调簿记出错
+            let brood = 0;
+            for (const o of this.enemies) {
+              if (!o.dead && o.parentId === e.id) brood++;
+            }
+            const hatch = Math.min(2, 6 - brood);
+            for (let k = 0; k < hatch; k++) {
+              const a = Math.random() * TAU;
+              const broodHp = e.maxHp * (8 / 55); // ≈ 8 * hpScale，精英巢子体随之增强
+              this.enemies.push({
+                id: this.enemyId++, kind: 'grunt', parentId: e.id,
+                x: e.x + Math.cos(a) * (e.r + 4), y: e.y + Math.sin(a) * (e.r + 4),
+                vx: Math.cos(a) * 140, vy: Math.sin(a) * 140,
+                r: 8, hp: broodHp, maxHp: broodHp,
+                speed: 150, damage: 5, score: 4,
+                color: '#22d3ee', flash: 0, hitScale: 1, impactAt: -Infinity, slow: 0, spawnDelay: 0.2,
+                fireTimer: 2, fuse: -1, wobble: rand(0, TAU), angle: 0, phase: 0, elite: false,
+                stage: 1, mutation: [], shieldHp: 0, invuln: 0, mutTimer: 1, enchantCd: 0,
+                freeze: 0, timeStop: 0, flankSide: Math.random() < 0.5 ? -1 : 1,
+                flankAngle: rand(Math.PI / 3, Math.PI / 2), flankRange: rand(80, 120), rangeHold: false,
+              });
+            }
+            if (hatch > 0) {
+              this.ringBurst(e.x, e.y, '#22d3ee', e.r * 1.4);
+              this.addText(e.x, e.y - e.r - 8, '孵化!', '#22d3ee', 14);
+            }
+          }
+          break;
+        }
         case 'bomber': {
-          ax = nx * 1.15; ay = ny * 1.15;
+          ax = moveNx * 1.15; ay = moveNy * 1.15;
           // Melee weapons get a longer telegraph window so they can react.
           const meleeArmed = this.weapon.kind === 'melee';
           const armRange = meleeArmed ? 88 : 62;
@@ -3451,8 +4156,8 @@ export class Game {
             if (e.fuse <= 0 && !e.dead) {
               e.dead = true;
               const explDmg = this.weapon.kind === 'melee' ? e.damage * 0.7 : e.damage;
-              this.explosion(e.x, e.y, 96, explDmg, '#ff5ea8');
-              this.killEnemy(e, i, false);
+              this.explosion(e.x, e.y, 96, explDmg, '#ff5ea8', 'bomber');
+              this.killEnemy(e, false);
               continue;
             }
           }
@@ -3464,15 +4169,54 @@ export class Game {
           if (e.stage === 1 && hpRatio <= 0.6) {
             e.stage = 2;
             this.addText(this.W / 2, this.H * 0.28, '首领二阶段 · 增援抵达', '#ff8fa3', 25);
-            this.flash = Math.max(this.flash, 0.45);
+            this.flash = Math.max(this.flash, 0.25);
             sfx.boss();
             for (let a = 0; a < 2; a++) this.spawnEnemy(a ? 'shielder' : 'runner');
             this.ringBurst(e.x, e.y, '#ff2e63', 180);
           }
+          // ══════════ 终局首领第四阶段：仅 15 波终极首领（非无尽） ══════════
+          // 门控复用 e.fuse（boss 原本不用 fuse，恒为 -1）：进入后 fuse 转为 6s 扫射循环
+          // 且永不回到负值，天然"只进一次"，也不干扰既有 stage===2 的 30% 检查。
+          const isFinal = this.wave >= FINAL_WAVE && !this.endless;
+          if (isFinal && e.fuse < 0 && hpRatio < 0.4) {
+            this.addText(this.W / 2, this.H * 0.28, '深渊之心 · 终焉守卫', '#22d3ee', 27);
+            this.flash = Math.max(this.flash, 0.3);
+            sfx.boss();
+            for (let a = 0; a < 2; a++) this.spawnEnemy('shielder');
+            this.ringBurst(e.x, e.y, '#22d3ee', 200);
+            e.fuse = 2; // 2s 后开始第一轮扇形扫射
+          }
+          if (isFinal && e.fuse >= 0) {
+            e.fuse -= dt;
+            if (e.fuse <= 0) {
+              e.fuse = 6;
+              const bx = e.x;
+              const by = e.y;
+              const aim = Math.atan2(this.py - by, this.px - bx); // 锁定玩家当时位置
+              const half = (70 * Math.PI) / 360; // 70° 扇形的半角
+              this.telegraphs.push({
+                id: this.propId++, kind: 'sector', x: bx, y: by,
+                angle: aim, length: 420, width: half * 2, radius: 420,
+                life: 1.1, maxLife: 1.1, color: '#ff2e63',
+                onFire: () => {
+                  this.ringBurst(bx, by, '#ff2e63', 130);
+                  sfx.boom(true, 0.8);
+                  const pdx = this.px - bx;
+                  const pdy = this.py - by;
+                  const pd = Math.hypot(pdx, pdy) || 1;
+                  let dAng = Math.abs(Math.atan2(pdy, pdx) - aim) % TAU;
+                  if (dAng > Math.PI) dAng = TAU - dAng;
+                  if (pd < 420 + this.pr && dAng < half) {
+                    this.hurtPlayer(30, pdx / pd, pdy / pd, `boss: ${this.hud.bossName || '深渊领主'}`);
+                  }
+                },
+              });
+            }
+          }
           if (e.stage === 2 && hpRatio <= 0.3) {
             e.stage = 3;
             this.addText(this.W / 2, this.H * 0.28, '首领三阶段 · 深渊狂暴', '#ffd166', 27);
-            this.flash = Math.max(this.flash, 0.6);
+            this.flash = Math.max(this.flash, 0.35);
             sfx.boss();
             for (let a = 0; a < 3; a++) this.spawnEnemy(a === 0 ? 'healer' : 'runner');
             this.telegraphs.push({
@@ -3553,6 +4297,22 @@ export class Game {
         }
       }
 
+      // 蜂群单位只对最近 5 个同类施加局部互斥，避免同点堆叠与全量两两扫描。
+      const isSwarmUnit = e.kind === 'splitter' || e.parentId !== undefined || (this.waveMode === 'swarm' && e.kind === 'grunt');
+      if (isSwarmUnit) {
+        const peers = this.grid.queryCircle(e.x, e.y, 30)
+          .filter((o) => o !== e && !o.dead && o.spawnDelay <= 0 && o.kind === e.kind)
+          .map((o) => ({ o, d: Math.hypot(e.x - o.x, e.y - o.y) }))
+          .filter(({ d }) => d > 0 && d < 30)
+          .sort((a, b) => a.d - b.d)
+          .slice(0, 5);
+        for (const { o, d } of peers) {
+          const repel = ((30 - d) / 30) * 0.9;
+          ax += ((e.x - o.x) / d) * repel;
+          ay += ((e.y - o.y) / d) * repel;
+        }
+      }
+
       // ══════════ 狂暴计时：波次超时，全场敌人逐步狂暴 ══════════
       // 第 20 秒起敌人加速 25%，第 35 秒 +50%，第 55 秒 +80%。
       // 逼迫玩家高效清场，杜绝"龟缩输出"式的割草节奏。
@@ -3569,7 +4329,8 @@ export class Game {
 
       // Frenzy mutation: low HP turns the enemy into a kamikaze rush — kill it fast.
       const frenzyMul = e.mutation.includes('frenzy') && e.hp / e.maxHp < 0.3 ? 1.7 : 1;
-      const effSpeed = e.speed * enrageMul * frenzyMul;
+      const pressureMul = e.kind === 'tank' || e.mutation.includes('guardian') ? 0.6 : 1;
+      const effSpeed = dashCap > 0 ? dashCap : e.speed * enrageMul * frenzyMul * pressureMul;
       const acc = effSpeed * slowMul * 8;
       e.vx += ax * acc * dt;
       e.vy += ay * acc * dt;
@@ -3585,11 +4346,12 @@ export class Game {
       // soft separation
       for (let j = i - 1; j >= 0; j--) {
         const o = this.enemies[j];
-        if (o.spawnDelay > 0) continue;
+        if (o.spawnDelay > 0 || o.dead) continue;
         const ddx = o.x - e.x;
         const ddy = o.y - e.y;
-        const dd = Math.hypot(ddx, ddy);
         const min = e.r + o.r;
+        if (Math.abs(ddx) >= min || Math.abs(ddy) >= min) continue;
+        const dd = Math.sqrt(ddx * ddx + ddy * ddy);
         if (dd > 0 && dd < min) {
           const p = ((min - dd) / dd) * 0.5;
           e.x -= ddx * p; e.y -= ddy * p;
@@ -3605,7 +4367,7 @@ export class Game {
         if (this.dashTime > 0 && this.relics.includes('ghost_boots')) {
           // Ghost boots completely ignore contact damage while dashing
         } else {
-          this.hurtPlayer(e.damage, nx, ny);
+          this.hurtPlayer(e.damage, nx, ny, e.kind === 'boss' ? (this.hud.bossName || '深渊领主') : (ENEMY_NAMES[e.kind] ?? e.kind));
           if (this.state !== 'playing') return;
         }
       }
@@ -3613,23 +4375,25 @@ export class Game {
   }
 
   private enemyShot(e: Enemy, angle: number, speed: number, dmg: number, r: number) {
-    this.ebullets.push({
-      x: e.x + Math.cos(angle) * (e.r + 4),
-      y: e.y + Math.sin(angle) * (e.r + 4),
-      vx: Math.cos(angle) * speed,
-      vy: Math.sin(angle) * speed,
+    this.spawnEnemyBullet(
+      e.x + Math.cos(angle) * (e.r + 4),
+      e.y + Math.sin(angle) * (e.r + 4),
+      Math.cos(angle) * speed,
+      Math.sin(angle) * speed,
       r,
       dmg,
-      life: 5,
-      color: e.color,
-    });
+      5,
+      e.color,
+      e.kind === 'boss' ? `boss: ${this.hud.bossName || '深渊领主'}` : e.kind,
+    );
   }
 
   private damageEnemy(e: Enemy, dmg: number, hx: number, hy: number, crit: boolean, knock: number, procEnchant = true) {
+    if (e.dead) return;
     // Guardian mutation aura: nearby enemies take far less damage — focus it down first.
     if (e.mutation.length && !e.mutation.includes('guardian')) {
       for (const g of this.enemies) {
-        if (g === e || !g.mutation.includes('guardian') || g.spawnDelay > 0) continue;
+        if (g === e || g.dead || !g.mutation.includes('guardian') || g.spawnDelay > 0) continue;
         if (Math.hypot(g.x - e.x, g.y - e.y) < 170 + g.r) {
           dmg *= 0.65;
           this.addParticle(hx, hy, rand(-30, 30), rand(-30, 30), 0.2, 1.6, '#ffd166', 'spark');
@@ -3667,6 +4431,8 @@ export class Game {
     if (this.relics.includes('blood_crystal') && this.hp / this.maxHp < 0.3) {
       dmg *= 1.6;
     }
+    if (this.relicBuffs.bloodRune > 0) dmg *= 1.25;
+    if (this.relicEnemyEffects.get(e.id)?.marked) dmg *= 1.3;
     // Executioner Axe relic: Elite and Boss enemies take 100% more execution damage
     if (this.relics.includes('executioner_axe') && (e.elite || e.kind === 'boss') && e.hp / e.maxHp < 0.18 && this.stats.execution > 0) {
       dmg *= 2;
@@ -3682,7 +4448,7 @@ export class Game {
         if (this.stats.shotgunBreach) {
           this.ringBurst(e.x, e.y, '#f59e0b', 48 + this.stats.shotgunPointBlank * 12);
           for (const other of this.enemies) {
-            if (other === e || other.spawnDelay > 0) continue;
+            if (other === e || other.dead || other.spawnDelay > 0) continue;
             const od = Math.hypot(other.x - e.x, other.y - e.y);
             if (od < 70) {
               const a = Math.atan2(other.y - e.y, other.x - e.x);
@@ -3701,26 +4467,48 @@ export class Game {
         sfx.execute();
       }
     }
+    // 伤害软上限：超过阈值的部分仅生效 25%，防止中后期一发清屏
+    dmg = softcap(dmg, 80 + this.wave * 12, 0.25);
+    if (e.kind === 'boss') dmg = softcap(dmg, e.maxHp * 0.06, 0.15);
     e.hp -= dmg;
-    e.flash = 1;
+    const impact = this.ambientT - e.impactAt >= 0.12;
+    if (impact) {
+      e.impactAt = this.ambientT;
+      e.flash = 1;
+      e.hitScale = this.reduceMotion ? 1 : crit ? 1.16 : 1.08;
+    }
+    this.lastHitAngle = Math.atan2(e.y - this.py, e.x - this.px);
     if (this.stats.frost > 0) e.slow = 1.2;
     if (knock > 0) {
       const a = Math.atan2(e.y - this.py, e.x - this.px);
       e.vx += Math.cos(a) * knock * 320;
       e.vy += Math.sin(a) * knock * 320;
     }
+    // ---- 吸血汇总：单次命中的总回血受上限约束，避免高频武器无限续航 ----
+    let heal = 0;
     // General lifesteal
     if (this.stats.lifesteal > 0) {
-      this.hp = Math.min(this.maxHp, this.hp + dmg * this.stats.lifesteal);
+      heal += dmg * this.stats.lifesteal;
     }
     // Blade sustain: melee lifesteal
     if (this.weapon.kind === 'melee' && this.stats.bladeSustain > 0) {
       const lowHpMul = (this.levels.vampire_deepen1 ?? 0) > 0 && this.hp / this.maxHp < 0.5 ? 2 : 1;
-      this.hp = Math.min(this.maxHp, this.hp + dmg * this.stats.bladeSustain * lowHpMul);
+      heal += dmg * this.stats.bladeSustain * lowHpMul;
     }
     // Shotgun burst lifesteal: crit only
     if (this.weapon.kind === 'shotgun' && crit && this.stats.lifestealBurst > 0) {
-      this.hp = Math.min(this.maxHp, this.hp + dmg * this.stats.lifestealBurst);
+      heal += dmg * this.stats.lifestealBurst;
+    }
+    if (heal > 0) {
+      // 单次命中回血不超过最大生命的 5%
+      const healCap = this.maxHp * 0.05;
+      heal = Math.min(heal, healCap);
+      if (this.relics.includes('gravity_lens')) {
+        const shieldGain = heal * 0.2;
+        this.relicShield = Math.min(30, this.relicShield + shieldGain);
+        heal *= 0.8;
+      }
+      this.hp = Math.min(this.maxHp, this.hp + heal);
     }
     // Slow shell: shotgun slows enemies
     if (this.weapon.kind === 'shotgun' && this.stats.slowShell > 0) {
@@ -3734,20 +4522,22 @@ export class Game {
     if (procEnchant) this.onHitEnchant(e, hx, hy, dmg);
     if (crit) {
       this.addText(hx, hy - 8, `${Math.round(dmg)}!`, '#ffe066', 20);
-      this.shake = Math.max(this.shake, 4);
-    } else if (dmg > 3) {
-      this.addText(hx, hy - 6, `${Math.round(dmg)}`, '#ffffff', 13);
+      this.applyFeel(FEEL.crit);
+      if (impact) this.shockwave(hx, hy, '#ffe066', 22 + e.r * 0.5);
+    } else {
+      this.applyFeel(FEEL.hit);
+      if (dmg > 3) this.addText(hx, hy - 6, `${Math.round(dmg)}`, '#ffffff', 13);
     }
-    for (let i = 0; i < (crit ? 9 : 4); i++) {
+    // 方向性火花：沿"玩家 → 命中点"张开锥形，让子弹来向可读
+    const impactAngle = Math.atan2(hy - this.py, hx - this.px);
+    if (impact) this.impactBurst(hx, hy, impactAngle, crit ? 5 : 3, crit ? '#ffe066' : e.color);
+    for (let i = 0; i < (impact ? crit ? 4 : 2 : 0); i++) {
       const a = Math.random() * TAU;
       this.addParticle(hx, hy, Math.cos(a) * rand(40, 220), Math.sin(a) * rand(40, 220), 0.3, rand(1.5, 3.5), crit ? '#ffe066' : e.color, 'spark');
     }
     if (e.hp <= 0 && !e.dead) {
       e.dead = true;
-      const idx = this.enemies.indexOf(e);
-      if (idx >= 0) {
-        this.killEnemy(e, idx, true);
-      }
+      this.killEnemy(e, true);
     }
   }
 
@@ -3757,8 +4547,14 @@ export class Game {
     sfx.streak();
   }
 
-  private killEnemy(e: Enemy, index: number, reward: boolean) {
-    this.enemies.splice(index, 1);
+  /** 击杀处理。调用前须置 e.dead = true；实体在本帧 update 末尾统一压缩移除 */
+  private killEnemy(e: Enemy, reward: boolean) {
+    this.relicEnemyEffects.delete(e.id);
+    if (reward && this.relics.includes('blood_rune') && Math.random() < 0.15) {
+      this.relicBuffs.bloodRune = 5;
+      this.addText(e.x, e.y - e.r - 22, '嗜血符文 · 伤害+25%', '#ef4444', 16);
+      this.ringBurst(e.x, e.y, '#ef4444', e.r * 2);
+    }
     // Killing a bomber while its fuse is lit — safely defused. Big fireworks, no self-hurt.
     if (e.kind === 'bomber' && e.fuse >= 0 && reward) {
       this.addText(e.x, e.y - e.r - 8, '拆弹!', '#38f8d4', 20);
@@ -3785,11 +4581,12 @@ export class Game {
           vx: Math.cos(a) * 180, vy: Math.sin(a) * 180,
           r: 11, hp: e.maxHp * 0.32, maxHp: e.maxHp * 0.32,
           speed: 150, damage: e.damage * 0.6, score: Math.round(e.score * 0.3),
-          color: '#a3e635', flash: 0, slow: 0, spawnDelay: 0.12,
+          color: '#a3e635', flash: 0, hitScale: 1, impactAt: -Infinity, slow: 0, spawnDelay: 0.12,
           fireTimer: 2, fuse: -1, wobble: rand(0, TAU), angle: 0, phase: 0, elite: false,
           stage: 1,
           mutation: [], shieldHp: 0, invuln: 0, mutTimer: 1, enchantCd: 0,
-          freeze: 0, timeStop: 0,
+          freeze: 0, timeStop: 0, flankSide: Math.random() < 0.5 ? -1 : 1,
+          flankAngle: rand(Math.PI / 3, Math.PI / 2), flankRange: rand(80, 120), rangeHold: false,
         });
       }
       this.addText(e.x, e.y - e.r - 8, '裂变!', '#a3e635', 16);
@@ -3804,7 +4601,14 @@ export class Game {
     // Nature enchant: bonus heal on kill
     if (this.ench('nature') > 0 && reward) {
       const heal = 8 * this.ench('nature');
+      const beforeHeal = this.hp;
       this.hp = Math.min(this.maxHp, this.hp + heal);
+      if (this.hp > beforeHeal) {
+        const leafCount = this.reduceMotion ? 2 : 5;
+        for (let i = 0; i < leafCount; i++) {
+          this.addParticle(this.px + rand(-14, 14), this.py + rand(-8, 8), rand(-28, 28), -80, 0.42, rand(1.8, 3), '#4ade80', 'spark');
+        }
+      }
       if (Math.random() < 0.3) this.addText(e.x, e.y - e.r - 18, `+${heal}`, '#4ade80', 14);
     }
     if ((this.levels.vampire_deepen2 ?? 0) > 0 && reward) {
@@ -3820,12 +4624,12 @@ export class Game {
     else if (this.combo === 40) this.announce('神 挡 杀 神', '#ff2e63');
 
     const isBoss = e.kind === 'boss';
-    this.shake = Math.max(this.shake, isBoss ? 22 : e.r * 0.35);
-    this.hitStop = Math.max(this.hitStop, isBoss ? 0.22 : 0.045);
+    // 体积仍决定震屏上限，FEEL.kill 只兜住小怪的下限
+    this.applyFeel(FEEL.kill);
+    if (this.shakeEnabled && !this.reduceMotion) this.shake = Math.max(this.shake, e.r * 0.35);
     if (isBoss) {
-      this.flash = 0.8;
-      this.timeScale = 0.32;
-      this.timeScaleRecovery = 3.4;
+      this.applyFeel(FEEL.bossKill);
+      this.shockwave(e.x, e.y, '#ffd166', e.r * 3.2);
       this.addText(e.x, e.y - 20, '首领击破!', '#ffd166', 32);
       sfx.boom(true);
       this.rerolls = Math.min(4, this.rerolls + 1);
@@ -3838,7 +4642,7 @@ export class Game {
       const radius = 120 + this.stats.timewarp * 40;
       let caught = false;
       for (const nearby of this.enemies) {
-        if (nearby.spawnDelay > 0 || nearby.hp <= 0) continue;
+        if (nearby.dead || nearby.spawnDelay > 0 || nearby.hp <= 0) continue;
         if (Math.hypot(nearby.x - e.x, nearby.y - e.y) < radius + nearby.r) {
           nearby.timeStop = Math.max(nearby.timeStop, 0.45);
           caught = true;
@@ -3879,9 +4683,9 @@ export class Game {
     }
     if (e.elite) {
       this.addText(e.x, e.y - e.r - 10, '精英击破!', '#ffd166', 22);
-      this.shake = Math.max(this.shake, 12);
-      this.hitStop = Math.max(this.hitStop, 0.08);
+      this.applyFeel(FEEL.eliteKill);
       this.ringBurst(e.x, e.y, '#ffd166', e.r * 2.4);
+      this.shockwave(e.x, e.y, '#ffd166', e.r * 2.6);
     }
     if (reward) {
       let goldDrop = Math.max(1, Math.round(e.score * 0.22 * (e.elite ? 2 : 1) * (isBoss ? 4 : 1)));
@@ -3914,19 +4718,17 @@ export class Game {
     for (let i = 0; i < count; i++) {
       const target = this.nearestEnemy(x, y, 700);
       const a = target ? Math.atan2(target.y - y, target.x - x) + rand(-0.2, 0.2) : (i / count) * TAU;
-      this.bullets.push({
+      this.spawnBullet(
         x, y,
-        vx: Math.cos(a) * this.stats.bulletSpeed * 0.85,
-        vy: Math.sin(a) * this.stats.bulletSpeed * 0.85,
-        r: Math.max(3.5, this.stats.bulletR * 0.78),
-        dmg: this.stats.damage * 0.55,
-        pierce: 0,
-        crit: false,
-        life: 1.15,
-        hit: new Set(),
-        trail: [],
-        bounce: 0,
-      });
+        Math.cos(a) * this.stats.bulletSpeed * 0.85,
+        Math.sin(a) * this.stats.bulletSpeed * 0.85,
+        Math.max(3.5, this.stats.bulletR * 0.78),
+        this.stats.damage * 0.55,
+        0,
+        false,
+        1.15,
+        0,
+      );
     }
   }
 
@@ -3973,7 +4775,7 @@ export class Game {
     const pd = Math.hypot(this.px - b.x, this.py - b.y);
     if (pd < 46 + this.pr && this.dashTime <= 0) {
       const a = Math.atan2(this.py - b.y, this.px - b.x);
-      this.hurtPlayer(10, -Math.cos(a), -Math.sin(a));
+      this.hurtPlayer(10, -Math.cos(a), -Math.sin(a), '爆炸桶');
     }
     // Nearby barrels are armed quickly, not instant-hit: chain remains readable.
     for (const other of this.barrels) {
@@ -3986,7 +4788,7 @@ export class Game {
     this.addText(b.x, b.y - 20, '引爆!', '#fb923c', 22);
   }
 
-  private explosion(x: number, y: number, radius: number, dmg: number, color: string) {
+  private explosion(x: number, y: number, radius: number, dmg: number, color: string, source = '爆炸') {
     this.shake = Math.max(this.shake, 12);
     this.flash = Math.max(this.flash, 0.3);
     sfx.boom(radius > 90);
@@ -3998,7 +4800,7 @@ export class Game {
     }
     if (Math.hypot(this.px - x, this.py - y) < radius + this.pr) {
       const a = Math.atan2(this.py - y, this.px - x);
-      this.hurtPlayer(dmg, -Math.cos(a), -Math.sin(a));
+      this.hurtPlayer(dmg, -Math.cos(a), -Math.sin(a), source);
     }
   }
 
@@ -4008,13 +4810,15 @@ export class Game {
       const a = Math.random() * TAU;
       this.addParticle(x, y, Math.cos(a) * rand(80, 340), Math.sin(a) * rand(80, 340), 0.45, rand(2, 5), '#ffb15e', 'spark');
     }
-    for (const e of [...this.enemies]) {
-      if (e.spawnDelay > 0) continue;
+    const en = this.enemies.length;
+    for (let i = 0; i < en; i++) {
+      const e = this.enemies[i];
+      if (e.dead || e.spawnDelay > 0) continue;
       if (Math.hypot(e.x - x, e.y - y) < radius + e.r) this.damageEnemy(e, dmg, e.x, e.y, false, 0.25, false);
     }
   }
 
-  private hurtPlayer(dmg: number, nx: number, ny: number) {
+  private hurtPlayer(dmg: number, nx: number, ny: number, source = '未知') {
     // Damage reduction from weapon-specific armor
     if (this.weapon.kind === 'melee' && this.stats.bladeArmor > 0) {
       dmg *= (1 - this.stats.bladeArmor);
@@ -4023,7 +4827,7 @@ export class Game {
       // Check if any enemy is close
       let closeEnemy = false;
       for (const e of this.enemies) {
-        if (e.spawnDelay > 0) continue;
+        if (e.dead || e.spawnDelay > 0) continue;
         if (Math.hypot(e.x - this.px, e.y - this.py) < 100) {
           closeEnemy = true;
           break;
@@ -4035,7 +4839,7 @@ export class Game {
       // Check if all enemies are far
       let allFar = true;
       for (const e of this.enemies) {
-        if (e.spawnDelay > 0) continue;
+        if (e.dead || e.spawnDelay > 0) continue;
         if (Math.hypot(e.x - this.px, e.y - this.py) < 200) {
           allFar = false;
           break;
@@ -4073,9 +4877,10 @@ export class Game {
         // Snappy hit-stop instead of a long slow-mo drag.
         this.timeScale = 0.5;
         this.timeScaleRecovery = 11;
-        this.hitStop = Math.max(this.hitStop, 0.045);
+        this.applyFeel(FEEL.parry);
         this.iframe = Math.max(this.iframe, 0.45);
         this.dashCd = 0; // reward: instantly re-dash to keep the flow going
+        if (this.relics.includes('time_crystal')) this.relicBuffs.timeCrystal = 2;
         this.combo++;
         this.bestWaveCombo = Math.max(this.bestWaveCombo, this.combo);
         const label = this.parryChain > 1 ? `完美闪避 x${this.parryChain}!` : '完美闪避!';
@@ -4083,8 +4888,10 @@ export class Game {
         // Parry shockwave scales with the chain — turns defense into offense.
         const pushR = 90 + this.parryChain * 26;
         this.ringBurst(this.px, this.py, '#a78bfa', pushR);
-        for (const e of [...this.enemies]) {
-          if (e.spawnDelay > 0) continue;
+        const pn = this.enemies.length;
+        for (let k = 0; k < pn; k++) {
+          const e = this.enemies[k];
+          if (e.dead || e.spawnDelay > 0) continue;
           const d = Math.hypot(e.x - this.px, e.y - this.py);
           if (d < pushR + e.r) {
             e.slow = Math.max(e.slow, 0.6);
@@ -4094,13 +4901,16 @@ export class Game {
             if (this.parryChain >= 2) this.damageEnemy(e, this.stats.damage * 0.6 * chainMul, e.x, e.y, false, 0, false);
           }
         }
-        sfx.perfect();
+        sfx.parry();
         if (this.hapticsEnabled) { try { navigator.vibrate(this.parryChain > 1 ? [12, 18, 24] : [10, 16]); } catch {} }
         for (let i = 0; i < 18 + this.parryChain * 4; i++) {
           const a = Math.random() * TAU;
           this.addParticle(this.px, this.py, Math.cos(a) * rand(140, 380), Math.sin(a) * rand(140, 380), 0.42, rand(2, 5), i % 4 === 0 ? '#ffffff' : '#a78bfa', 'spark');
         }
-        this.shake = this.shakeEnabled && !this.reduceMotion ? Math.max(this.shake, 7 + this.parryChain) : this.shake;
+        this.applyFeel(FEEL.parry);
+        // 连段越长震得越重，保持原来的递增手感
+        if (this.shakeEnabled && !this.reduceMotion) this.shake = Math.max(this.shake, 7 + this.parryChain);
+        this.shockwave(this.px, this.py, '#a78bfa', 70);
         return;
       }
       return;
@@ -4115,38 +4925,62 @@ export class Game {
       }
       return;
     }
+    if (this.relicShield > 0) {
+      const absorbed = Math.min(this.relicShield, dmg);
+      this.relicShield -= absorbed;
+      dmg -= absorbed;
+      this.addText(this.px, this.py - 30, `护盾 -${Math.round(absorbed)}`, '#14b8a6', 17);
+      this.ringBurst(this.px, this.py, '#14b8a6', 68);
+      if (dmg <= 0) {
+        this.iframe = 0.2;
+        return;
+      }
+    }
     this.waveHit = true;
     // thorns retaliation
     if (this.stats.thorns > 0) {
       const shots = 6 + this.stats.thorns * 3;
       for (let i = 0; i < shots; i++) {
         const a = (i / shots) * TAU;
-        this.bullets.push({
-          x: this.px + Math.cos(a) * 20,
-          y: this.py + Math.sin(a) * 20,
-          vx: Math.cos(a) * 520,
-          vy: Math.sin(a) * 520,
-          r: this.stats.bulletR,
-          dmg: this.stats.damage * 0.8,
-          pierce: 0,
-          crit: false,
-          life: 0.9,
-          hit: new Set(),
-          trail: [],
-          bounce: 0,
-        });
+        this.spawnBullet(
+          this.px + Math.cos(a) * 20,
+          this.py + Math.sin(a) * 20,
+          Math.cos(a) * 520,
+          Math.sin(a) * 520,
+          this.stats.bulletR,
+          this.stats.damage * 0.8,
+          0,
+          false,
+          0.9,
+          0,
+        );
       }
     }
+    this.lastDamageSource = source;
     this.hp -= dmg;
+    // 棱镜残片：实际扣血成功才反弹（被护盾/无敌帧/作弊挡下的不算），0.5s 节流
+    if (this.relics.includes('mirror_shard') && this.elapsed >= this.mirrorReadyAt) {
+      let nearest: Enemy | null = null;
+      let best = 360;
+      for (const en of this.enemies) {
+        if (en.dead || en.spawnDelay > 0) continue;
+        const d = Math.hypot(en.x - this.px, en.y - this.py);
+        if (d < best) { best = d; nearest = en; }
+      }
+      if (nearest) {
+        this.mirrorReadyAt = this.elapsed + 0.5;
+        this.damageEnemy(nearest, dmg * 1.5, nearest.x, nearest.y, false, 0, false);
+        this.addText(nearest.x, nearest.y - nearest.r - 10, '反噬!', '#93c5fd', 16);
+        this.ringBurst(this.px, this.py, '#93c5fd', 70);
+      }
+    }
     if (this.chronoTime > 0) this.chronoDamageTaken += dmg;
     this.iframe = 0.85;
     this.combo = 0;
     this.comboTimer = 0;
     this.pvx = -nx * 340;
     this.pvy = -ny * 340;
-    this.shake = Math.max(this.shake, 14);
-    this.hitStop = Math.max(this.hitStop, 0.07);
-    this.flash = Math.max(this.flash, 0.45);
+    this.applyFeel(FEEL.hurt);
     sfx.hurt();
     this.addText(this.px, this.py - 26, `-${Math.round(dmg)}`, '#ff5f7e', 22);
     for (let i = 0; i < 20; i++) {
@@ -4164,18 +4998,10 @@ export class Game {
   private gameOver() {
     if (this.state === 'dying' || this.state === 'gameover') return;
     this.hp = 0;
-    this.timeScale = 0.18;
-    this.shake = this.shakeEnabled && !this.reduceMotion ? 26 : 0;
-    this.flash = 0.9;
+    this.applyFeel(FEEL.death);
     this.deathTimer = this.reduceMotion ? 0.28 : 0.72;
-    this.deathResult = {
-      score: Math.round(this.score),
-      wave: this.wave,
-      time: this.elapsed,
-      kills: this.kills,
-      cheated: this.cheat,
-      synergies: [...this.activeSynergies],
-    };
+    this.commitMeta();
+    this.deathResult = this.getRunStats();
     this.keys.clear();
     this.moveVec = { x: 0, y: 0 };
     this.touchMove = { x: 0, y: 0 };
@@ -4183,6 +5009,7 @@ export class Game {
     this.joyActive = false;
     this.dashRequested = false;
     this.overRequested = false;
+    sfx.stopBgm();
     sfx.gameover();
     sfx.boom(true);
     for (let i = 0; i < 60; i++) {
@@ -4195,6 +5022,47 @@ export class Game {
   }
 
   /* ------------------------------ projectiles ------------------------------ */
+
+  /** 从对象池取玩家子弹，reset 全部字段后入场 */
+  private spawnBullet(
+    x: number, y: number, vx: number, vy: number,
+    r: number, dmg: number, pierce: number, crit: boolean,
+    life: number, bounce: number, fuel = 0, trailColor?: string,
+  ) {
+    const b = this.bulletPool.acquire();
+    const relicBounce = this.relics.includes('prism_heart') ? 1 : 0;
+    resetBullet(b, x, y, vx, vy, r, dmg, pierce, crit, life, Math.max(bounce, relicBounce), fuel);
+    b.trailColor = trailColor;
+    this.bullets.push(b);
+  }
+
+  /** 从对象池取敌方子弹，reset 全部字段后入场 */
+  private spawnEnemyBullet(
+    x: number, y: number, vx: number, vy: number,
+    r: number, dmg: number, life: number, color: string, source = '敌方弹幕',
+  ) {
+    const b = this.ebulletPool.acquire();
+    resetEnemyBullet(b, x, y, vx, vy, r, dmg, life, color);
+    b.source = source;
+    this.ebullets.push(b);
+  }
+
+  /** swap-and-pop 删除子弹并归还对象池（渲染按类型分层，顺序无关） */
+  private removeBullet(i: number) {
+    const arr = this.bullets;
+    const b = arr[i];
+    arr[i] = arr[arr.length - 1];
+    arr.pop();
+    this.bulletPool.release(b);
+  }
+
+  private removeEnemyBullet(i: number) {
+    const arr = this.ebullets;
+    const b = arr[i];
+    arr[i] = arr[arr.length - 1];
+    arr.pop();
+    this.ebulletPool.release(b);
+  }
 
   private updateBullets(dt: number) {
     const homing = this.stats.homing;
@@ -4224,8 +5092,12 @@ export class Game {
           }
         }
       }
-      b.trail.push({ x: b.x, y: b.y });
-      if (b.trail.length > 5) b.trail.shift();
+      // 定长环形缓冲写入轨迹（替代 push+shift 的每帧分配）
+      const tp = b.trail[b.trailHead];
+      tp.x = b.x;
+      tp.y = b.y;
+      b.trailHead = (b.trailHead + 1) % TRAIL_LEN;
+      if (b.trailLen < TRAIL_LEN) b.trailLen++;
       b.x += b.vx * dt;
       b.y += b.vy * dt;
       // wall bounce (ricochet)
@@ -4248,32 +5120,45 @@ export class Game {
             this.addParticle(clamp(b.x, 0, this.W), clamp(b.y, 0, this.H), rand(-90, 90), rand(-90, 90), 0.2, rand(1, 2.5), '#7ef9e0', 'spark');
           }
         }
-        this.bullets.splice(i, 1);
+        this.removeBullet(i);
         continue;
       }
-      // bullets hit barrels
-      for (const bar of [...this.barrels]) {
+      let consumed = false;
+      // bullets hit barrels（damageBarrel 只点燃引信，不删除桶，可正序遍历）
+      const nBar = this.barrels.length;
+      for (let k = 0; k < nBar; k++) {
+        const bar = this.barrels[k];
         if (Math.hypot(bar.x - b.x, bar.y - b.y) < bar.r + b.r) {
           this.damageBarrel(bar, b.dmg);
-          this.bullets.splice(i, 1);
+          consumed = true;
           break;
         }
       }
-      if (i >= this.bullets.length) continue;
+      if (consumed) {
+        this.removeBullet(i);
+        continue;
+      }
 
-      // bullets hit pylons
-      for (const pyl of [...this.pylons]) {
+      // bullets hit pylons（damagePylon 可能 splice 自身，倒序遍历）
+      for (let k = this.pylons.length - 1; k >= 0; k--) {
+        const pyl = this.pylons[k];
         if (pyl.friendly) continue;
         if (Math.hypot(pyl.x - b.x, pyl.y - b.y) < pyl.r + b.r) {
           this.damagePylon(pyl, b.dmg);
-          this.bullets.splice(i, 1);
+          consumed = true;
           break;
         }
       }
-      if (i >= this.bullets.length) continue;
+      if (consumed) {
+        this.removeBullet(i);
+        continue;
+      }
 
-      for (const e of [...this.enemies]) {
-        if (e.spawnDelay > 0 || b.hit.has(e.id)) continue;
+      // 子弹→敌人碰撞：经空间网格取候选，避免全量扫描
+      const cand = this.grid.queryCircle(b.x, b.y, b.r);
+      for (let k = 0; k < cand.length; k++) {
+        const e = cand[k];
+        if (e.dead || e.spawnDelay > 0 || b.hit.has(e.id)) continue;
         if (Math.hypot(e.x - b.x, e.y - b.y) < e.r + b.r) {
           // Shielder: blocks shots hitting its front arc — flank or dash it.
           if (e.kind === 'shielder') {
@@ -4286,7 +5171,7 @@ export class Game {
                 this.addParticle(b.x, b.y, rand(-140, 140), rand(-140, 140), 0.22, rand(1.4, 3), '#93c5fd', 'spark');
               }
               this.addText(b.x, b.y - 10, '格挡', '#93c5fd', 12);
-              this.bullets.splice(i, 1);
+              consumed = true;
               break;
             }
           }
@@ -4305,24 +5190,26 @@ export class Game {
             this.splashLock = true;
             const rr = (this.levels.slug_deepen2 ?? 0) > 0 ? 62 : 42;
             this.ringBurst(e.x, e.y, '#fb923c', rr);
-            for (const other of [...this.enemies]) {
-              if (other === e || other.spawnDelay > 0) continue;
+            const nEn = this.enemies.length;
+            for (let m = 0; m < nEn; m++) {
+              const other = this.enemies[m];
+              if (other === e || other.dead || other.spawnDelay > 0) continue;
               if (Math.hypot(other.x - e.x, other.y - e.y) < rr + other.r) {
                 this.damageEnemy(other, b.dmg * 0.34, other.x, other.y, false, 0.08, false);
               }
             }
             this.splashLock = false;
           }
-          this.hitStop = Math.max(this.hitStop, b.crit ? 0.05 : 0.018);
           if (this.stats.chain > 0) this.chainLightning(e, b.dmg * (0.58 + this.stats.chainPower * 0.08), 1 + this.stats.chainPower);
           if (b.pierce <= 0) {
-            this.bullets.splice(i, 1);
+            consumed = true;
             break;
           }
           b.pierce--;
           b.dmg *= 0.85;
         }
       }
+      if (consumed) this.removeBullet(i);
     }
   }
 
@@ -4330,7 +5217,7 @@ export class Game {
     let best: Enemy | null = null;
     let bd = 520 * 520;
     for (const e of this.enemies) {
-      if (e.spawnDelay > 0 || b.hit.has(e.id)) continue;
+      if (e.dead || e.spawnDelay > 0 || b.hit.has(e.id)) continue;
       const d = (e.x - b.x) ** 2 + (e.y - b.y) ** 2;
       if (d < bd) { bd = d; best = e; }
     }
@@ -4344,19 +5231,21 @@ export class Game {
       let target: Enemy | null = null;
       let bd = 200 * 200;
       for (const e of this.enemies) {
-        if (e.spawnDelay > 0 || used.has(e.id)) continue;
+        if (e.dead || e.spawnDelay > 0 || used.has(e.id)) continue;
         const d = (e.x - src.x) ** 2 + (e.y - src.y) ** 2;
         if (d < bd) { bd = d; target = e; }
       }
       if (!target) break;
       used.add(target.id);
-      // draw the arc as a chain of sparks
-      const steps = 6;
+      // 短命折线在 over 层绘制；reduceMotion 下退化为稳定直线。
+      if (this.lightningArcs.length >= 24) this.lightningArcs.shift();
+      this.lightningArcs.push({ x1: src.x, y1: src.y, x2: target.x, y2: target.y, life: 0.14 });
+      const steps = this.reduceMotion ? 2 : 6;
       for (let s = 0; s <= steps; s++) {
         const t = s / steps;
-        const x = src.x + (target.x - src.x) * t + rand(-8, 8);
-        const y = src.y + (target.y - src.y) * t + rand(-8, 8);
-        this.addParticle(x, y, rand(-30, 30), rand(-30, 30), 0.16, rand(1.4, 2.6), '#67e8f9', 'spark');
+        const x = src.x + (target.x - src.x) * t + (this.reduceMotion ? 0 : rand(-8, 8));
+        const y = src.y + (target.y - src.y) * t + (this.reduceMotion ? 0 : rand(-8, 8));
+        this.addParticle(x, y, rand(-30, 30), rand(-30, 30), 0.16, rand(1.4, 2.6), '#fde047', 'spark');
       }
       this.damageEnemy(target, dmg, target.x, target.y, false, 0.05, false);
       dmg *= 0.8;
@@ -4371,7 +5260,7 @@ export class Game {
       b.x += b.vx * dt;
       b.y += b.vy * dt;
       if (b.life <= 0 || b.x < -30 || b.x > this.W + 30 || b.y < -30 || b.y > this.H + 30) {
-        this.ebullets.splice(i, 1);
+        this.removeEnemyBullet(i);
         continue;
       }
       if (Math.random() < dt * 20) {
@@ -4382,23 +5271,24 @@ export class Game {
           // ghost_boots ignores bullet collision while dashing
         } else {
           const d = Math.hypot(b.vx, b.vy) || 1;
-          this.hurtPlayer(b.dmg, -b.vx / d, -b.vy / d);
-          this.ebullets.splice(i, 1);
+          this.hurtPlayer(b.dmg, -b.vx / d, -b.vy / d, b.source ?? '敌方弹幕');
+          this.removeEnemyBullet(i);
           if (this.state !== 'playing') return;
           continue;
         }
       }
       // Enemy bullets hit explosive barrels
       let hitBarrel = false;
-      for (const bar of [...this.barrels]) {
+      const nBar = this.barrels.length;
+      for (let k = 0; k < nBar; k++) {
+        const bar = this.barrels[k];
         if (!bar.armed && Math.hypot(bar.x - b.x, bar.y - b.y) < bar.r + b.r) {
           this.damageBarrel(bar, 15); // trigger fuse immediately!
-          this.ebullets.splice(i, 1);
           hitBarrel = true;
           break;
         }
       }
-      if (hitBarrel) continue;
+      if (hitBarrel) this.removeEnemyBullet(i);
     }
   }
 
@@ -4448,25 +5338,74 @@ export class Game {
   /* ------------------------------ particles ------------------------------ */
 
   private addParticle(x: number, y: number, vx: number, vy: number, life: number, size: number, color: string, kind: Particle['kind']) {
-    if (this.particles.length > 620) return;
-    this.particles.push({ x, y, vx, vy, life, maxLife: life, size, color, kind, drag: kind === 'smoke' ? 0.5 : 0.06, rot: Math.random() * TAU, spin: rand(-12, 12) });
+    if (this.particles.length >= this.particleCap) return;
+    const p = this.particlePool.acquire();
+    const drag = kind === 'smoke' ? 0.5 : kind === 'impact' ? 0.012 : 0.06;
+    resetParticle(p, x, y, vx, vy, life, size, color, kind, drag, Math.random() * TAU, rand(-12, 12));
+    this.particles.push(p);
   }
 
   private ringBurst(x: number, y: number, color: string, size: number) {
-    this.particles.push({ x, y, vx: 0, vy: 0, life: 0.42, maxLife: 0.42, size, color, kind: 'ring', drag: 0, rot: 0, spin: 0 });
+    // 环形冲击波以前绕过上限：波次爆量时它是压垮帧时的最后一根稻草
+    if (this.particles.length >= this.particleCap) return;
+    const p = this.particlePool.acquire();
+    resetParticle(p, x, y, 0, 0, 0.42, size, color, 'ring', 0, 0, 0);
+    this.particles.push(p);
+  }
+
+  /**
+   * 冲击波：原地扩散的粗描边环，用来给暴击/爆点一个"推开空气"的读感。
+   * 与 ringBurst 的区别是描边随扩散变粗、alpha 二次衰减，且走 additive 的 over 层。
+   */
+  private shockwave(x: number, y: number, color: string, size: number) {
+    if (this.reduceMotion) return;
+    if (this.particles.length >= this.particleCap) return;
+    const p = this.particlePool.acquire();
+    resetParticle(p, x, y, 0, 0, 0.3, size, color, 'shockwave', 0, 0, 0);
+    this.particles.push(p);
+  }
+
+  /**
+   * 方向性火花群：沿 angle 张开一个锥形，让"子弹从哪来"看得出来。
+   * @param angle  主方向（弧度），一般取玩家 → 命中点
+   * @param spread 锥形半角
+   */
+  private impactBurst(x: number, y: number, angle: number, count: number, color: string, spread = 0.55) {
+    if (this.reduceMotion) return;
+    for (let i = 0; i < count; i++) {
+      const a = angle + rand(-spread, spread);
+      const sp = rand(180, 460);
+      this.addParticle(x, y, Math.cos(a) * sp, Math.sin(a) * sp, rand(0.14, 0.26), rand(2, 4), color, 'impact');
+    }
   }
 
   private addText(x: number, y: number, text: string, color: string, size: number) {
-    if (this.texts.length > 60) this.texts.shift();
-    this.texts.push({ x, y, vy: -42, life: size > 24 ? 1.5 : 0.75, text, color, size });
+    // 按文本宽度估算后 clamp 到屏内，靠边命中的伤害数字 / 公告不会被裁掉半边
+    const half = size * text.length * 0.3;
+    x = Math.max(half, Math.min(this.W - half, x));
+    if (this.texts.length > 60) {
+      const old = this.texts.shift();
+      if (old) this.floatPool.release(old);
+    }
+    const t = this.floatPool.acquire();
+    resetFloatText(t, x, y, text, color, size);
+    this.texts.push(t);
+  }
+
+  /** swap-and-pop：粒子渲染按类型分层，顺序无关 */
+  private removeParticle(i: number) {
+    const arr = this.particles;
+    this.particlePool.release(arr[i]);
+    arr[i] = arr[arr.length - 1];
+    arr.pop();
   }
 
   private updateParticles(dt: number) {
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
       p.life -= dt;
-      if (p.life <= 0) { this.particles.splice(i, 1); continue; }
-      if (p.kind !== 'ring') {
+      if (p.life <= 0) { this.removeParticle(i); continue; }
+      if (p.kind !== 'ring' && p.kind !== 'shockwave') {
         p.x += p.vx * dt;
         p.y += p.vy * dt;
         const f = Math.pow(p.drag, dt);
@@ -4475,12 +5414,22 @@ export class Game {
         p.rot += p.spin * dt;
       }
     }
+    for (let i = this.lightningArcs.length - 1; i >= 0; i--) {
+      this.lightningArcs[i].life -= dt;
+      if (this.lightningArcs[i].life <= 0) this.lightningArcs.splice(i, 1);
+    }
     for (let i = this.texts.length - 1; i >= 0; i--) {
       const t = this.texts[i];
       t.life -= dt;
       t.y += t.vy * dt;
-      t.vy *= Math.pow(0.1, dt);
-      if (t.life <= 0) this.texts.splice(i, 1);
+      // 伤害数字走重力抛物线；大字公告 gravity 为 0，沿用原来的阻尼上浮
+      if (t.gravity > 0) t.vy += t.gravity * dt;
+      else t.vy *= Math.pow(0.1, dt);
+      if (t.life <= 0) {
+        this.floatPool.release(t);
+        this.texts[i] = this.texts[this.texts.length - 1];
+        this.texts.pop();
+      }
     }
   }
 
@@ -4492,23 +5441,109 @@ export class Game {
   }
 
   private glow(color: string, radius: number): HTMLCanvasElement {
-    const r = Math.max(4, Math.round(radius));
-    const key = color + r;
-    let c = this.glowCache.get(key);
-    if (!c) {
-      const s = r * 2;
-      c = document.createElement('canvas');
-      c.width = c.height = s * 2;
-      const g = c.getContext('2d')!;
-      const grad = g.createRadialGradient(s, s, 0, s, s, s);
-      grad.addColorStop(0, 'rgba(255,255,255,0.85)');
-      grad.addColorStop(0.22, this.hexA(color, 0.9));
-      grad.addColorStop(1, this.hexA(color, 0));
-      g.fillStyle = grad;
-      g.fillRect(0, 0, s * 2, s * 2);
-      this.glowCache.set(key, c);
+    return this.radialSprite(color, radius, 0, GLOW_STOPS, color);
+  }
+
+  /**
+   * 径向渐变精灵缓存。key = id + 量化半径，命中即 drawImage，
+   * 免掉每帧 createRadialGradient + addColorStop 的构建开销。
+   *
+   * 精灵内部按 SPRITE_SS 倍超采样，屏上仍按调用方给的半径绘制，
+   * 所以半径量化到 4px 只影响精灵分辨率，不改变画面尺寸。
+   *
+   * @param id     颜色/用途标识，参与 key
+   * @param radius 屏上半径（内部量化到 4px 步长）
+   * @param inner  渐变内圈占外圈的比例，对应 createRadialGradient 的 r0/r1
+   * @param stops  渐变色标；含 %C% 占位符时用 hexColor 展开成 rgba
+   */
+  private radialSprite(
+    id: string,
+    radius: number,
+    inner: number,
+    stops: readonly [number, string][],
+    hexColor?: string,
+  ): HTMLCanvasElement {
+    const r = Math.max(4, Math.round(radius / 4) * 4);
+    const key = id + '|' + r;
+    const hit = this.glowCache.get(key);
+    if (hit) {
+      // LRU：命中的项移到 Map 尾部，淘汰时从头部（最旧）删
+      this.glowCache.delete(key);
+      this.glowCache.set(key, hit);
+      return hit;
+    }
+    const ss = this.gfxTier === 'low' ? SPRITE_SS_LOW : SPRITE_SS_HIGH;
+    const s = r * ss;
+    const c = document.createElement('canvas');
+    c.width = c.height = s * 2;
+    const g = c.getContext('2d')!;
+    const grad = g.createRadialGradient(s, s, s * inner, s, s, s);
+    for (const [at, col] of stops) {
+      grad.addColorStop(at, hexColor ? col.replace('%C%', this.rgbTriplet(hexColor)) : col);
+    }
+    g.fillStyle = grad;
+    g.fillRect(0, 0, s * 2, s * 2);
+    this.glowCache.set(key, c);
+    if (this.glowCache.size > GLOW_CACHE_MAX) {
+      const oldest = this.glowCache.keys().next().value;
+      if (oldest !== undefined) this.glowCache.delete(oldest);
     }
     return c;
+  }
+
+  /** '#7ef9e0' → '126,249,224'，用于拼 rgba() 色标 */
+  private rgbTriplet(hex: string): string {
+    const n = parseInt(hex.slice(1), 16);
+    return `${(n >> 16) & 255},${(n >> 8) & 255},${n & 255}`;
+  }
+
+  /**
+   * 边缘发光条带精灵：1px 宽 × 32px 高的线性渐变，靠边最亮、向内归零。
+   * 竞技场四条边各 drawImage 一次并拉伸，替掉逐帧 shadowBlur 描边。
+   * 缓存进 glowCache（复用同一套 LRU），key 与径向精灵不冲突。
+   */
+  private edgeGlow(hexColor: string): HTMLCanvasElement {
+    const key = `edge:${hexColor}|4`;
+    const hit = this.glowCache.get(key);
+    if (hit) {
+      this.glowCache.delete(key);
+      this.glowCache.set(key, hit);
+      return hit;
+    }
+    const rgb = this.rgbTriplet(hexColor);
+    const c = document.createElement('canvas');
+    c.width = 1;
+    c.height = 32;
+    const g = c.getContext('2d')!;
+    const grad = g.createLinearGradient(0, 0, 0, 32);
+    grad.addColorStop(0, `rgba(${rgb},1)`);
+    grad.addColorStop(0.35, `rgba(${rgb},0.32)`);
+    grad.addColorStop(1, `rgba(${rgb},0)`);
+    g.fillStyle = grad;
+    g.fillRect(0, 0, 1, 32);
+    this.glowCache.set(key, c);
+    if (this.glowCache.size > GLOW_CACHE_MAX) {
+      const oldest = this.glowCache.keys().next().value;
+      if (oldest !== undefined) this.glowCache.delete(oldest);
+    }
+    return c;
+  }
+
+  /**
+   * 环形光晕精灵：中心透明、在 peak 比例处最亮、边缘归零，
+   * 用来替掉描边 + shadowBlur 的光环（shadowBlur 是 canvas2d 最贵的一档操作）。
+   * 屏上按外圈半径绘制，配合 globalAlpha 表达每帧脉动。
+   */
+  private ringGlow(hexColor: string, outerR: number, peak: number): HTMLCanvasElement {
+    const rgb = this.rgbTriplet(hexColor);
+    const p = Math.round(peak * 20) / 20;
+    return this.radialSprite(`ring:${hexColor}:${p}`, outerR, 0, [
+      [0, `rgba(${rgb},0)`],
+      [Math.max(0.02, p - 0.16), `rgba(${rgb},0)`],
+      [p, `rgba(${rgb},1)`],
+      [Math.min(0.999, p + 0.16), `rgba(${rgb},0.12)`],
+      [1, `rgba(${rgb},0)`],
+    ]);
   }
 
   /* ------------------------------ render ------------------------------ */
@@ -4519,18 +5554,22 @@ export class Game {
     const H = this.H;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
 
-    const g = ctx.createLinearGradient(0, 0, 0, H);
-    g.addColorStop(0, '#041016');
-    g.addColorStop(0.58, '#071a22');
-    g.addColorStop(1, '#0b242b');
-    ctx.fillStyle = g;
+    if (!this.bgGradient) this.rebuildGradients();
+    ctx.fillStyle = this.bgGradient!;
     ctx.fillRect(0, 0, W, H);
 
     if (!this.shakeEnabled || this.reduceMotion) {
       this.shake *= Math.pow(0.0001, 0.016);
     }
-    this.shakeX = this.shakeEnabled && !this.reduceMotion ? rand(-1, 1) * this.shake : 0;
-    this.shakeY = this.shakeEnabled && !this.reduceMotion ? rand(-1, 1) * this.shake : 0;
+    if (this.shakeEnabled && !this.reduceMotion) {
+      // 方向性震屏：70% 沿最近一次命中方向 + 30% 随机抖动，震动本身就在"推"敌人
+      const dx = Math.cos(this.lastHitAngle), dy = Math.sin(this.lastHitAngle);
+      this.shakeX = (dx * 0.7 + rand(-1, 1) * 0.3) * this.shake;
+      this.shakeY = (dy * 0.7 + rand(-1, 1) * 0.3) * this.shake;
+    } else {
+      this.shakeX = 0;
+      this.shakeY = 0;
+    }
     if (this.reduceMotion) { this.shakeX *= 0.3; this.shakeY *= 0.3; }
     ctx.save();
     ctx.translate(this.shakeX, this.shakeY);
@@ -4553,6 +5592,7 @@ export class Game {
       this.drawLaser(ctx);
       this.drawBullets(ctx);
       this.drawParticles(ctx, 'over');
+      this.drawLightningArcs(ctx);
       this.drawTexts(ctx);
       this.drawHudCanvas(ctx);
     } else {
@@ -4564,14 +5604,21 @@ export class Game {
 
     if (this.joyActive) this.drawJoystick(ctx);
 
-    if (this.flash > 0.01) {
-      ctx.fillStyle = `rgba(255,255,255,${Math.min(this.flash, 0.6) * 0.5})`;
+    if (this.flash > 0.01 && !this.reduceMotion) {
+      // 上限压到 0.35：Boss 战连续触发时不会把整屏洗白到看不清弹幕
+      ctx.fillStyle = `rgba(255,255,255,${Math.min(this.flash, 0.35) * 0.5})`;
       ctx.fillRect(0, 0, W, H);
     }
-    const vg = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.35, W / 2, H / 2, Math.max(W, H) * 0.75);
-    vg.addColorStop(0, 'rgba(0,0,0,0)');
-    vg.addColorStop(1, `rgba(${this.vignette > 0.4 ? '60,0,20' : '0,0,0'},${0.55 + this.vignette * 0.3})`);
-    ctx.fillStyle = vg;
+    const vKey = Math.round(this.vignette * 100);
+    if (!this.vignetteGradient || vKey !== this.vignetteKey) {
+      const v = vKey / 100;
+      const vg = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.35, W / 2, H / 2, Math.max(W, H) * 0.75);
+      vg.addColorStop(0, 'rgba(0,0,0,0)');
+      vg.addColorStop(1, `rgba(${v > 0.4 ? '60,0,20' : '0,0,0'},${0.55 + v * 0.3})`);
+      this.vignetteGradient = vg;
+      this.vignetteKey = vKey;
+    }
+    ctx.fillStyle = this.vignetteGradient;
     ctx.fillRect(0, 0, W, H);
     if (this.vignette > 0.02) {
       const pulse = 0.12 + Math.sin(this.elapsed * 6) * 0.06;
@@ -4608,8 +5655,18 @@ export class Game {
     // grid
     const cell = 64;
     const off = (this.bgOffset * 0.35) % cell;
+    const calm = this.reduceMotion;
+    let gridTint = '92,240,194';
+    let gridAccent = '126,249,224';
+    let gridAlphaMul = 1;
+    if (this.waveMode === 'swarm') { gridTint = '74,222,128'; gridAccent = '134,239,172'; gridAlphaMul = 1.3; }
+    else if (this.waveMode === 'rush') { gridTint = '248,113,113'; gridAccent = '254,202,202'; gridAlphaMul = 1.15; }
+    else if (this.waveMode === 'arsenal') { gridTint = '251,146,60'; gridAccent = '253,186,116'; gridAlphaMul = 1.2; }
+    else if (this.waveMode === 'elite') { gridTint = '250,204,21'; gridAccent = '254,240,138'; gridAlphaMul = 1.22; }
+    // 网格呼吸：静止画面也有"这块地板通着电"的感觉；reduceMotion 保持恒定亮度。
+    const gridA = (calm ? 0.045 : 0.03 + Math.sin(this.ambientT * 0.9) * 0.02) * gridAlphaMul;
     ctx.lineWidth = 1;
-    ctx.strokeStyle = 'rgba(92,240,194,0.045)';
+    ctx.strokeStyle = `rgba(${gridTint},${gridA.toFixed(4)})`;
     ctx.beginPath();
     for (let x = -off; x < W + cell; x += cell) {
       ctx.moveTo(x, 0);
@@ -4621,11 +5678,60 @@ export class Game {
     }
     ctx.stroke();
 
-    // arena border
-    const pulse = 0.14 + Math.sin(this.ambientT * 1.2) * 0.025;
-    ctx.strokeStyle = `rgba(92,240,194,${pulse})`;
+    if (!calm) {
+      // 交叉点微高亮：一次 fill 收掉全部小方块，避免上百次 fillRect
+      ctx.fillStyle = `rgba(${gridAccent},${(gridA * 2.4).toFixed(4)})`;
+      ctx.beginPath();
+      for (let x = -off; x < W + cell; x += cell) {
+        for (let y = -off; y < H + cell; y += cell) {
+          ctx.rect(x - 1, y - 1, 2, 2);
+        }
+      }
+      ctx.fill();
+
+      // 水平扫描线：向下滚动的两条淡亮带，只在 high 档开（低档最先砍全屏后处理）
+      if (this.scanlinesEnabled) {
+        for (let i = 0; i < 2; i++) {
+          const y = ((this.ambientT * 120 + i * H * 0.5) % (H + 40)) - 20;
+          ctx.fillStyle = `rgba(${gridAccent},${i ? 0.03 : 0.06})`;
+          ctx.fillRect(0, y, W, i ? 1 : 2);
+        }
+      }
+    }
+
+    // arena border：双线 + 外侧发光条带
+    const pulse = calm ? 0.14 : 0.14 + Math.sin(this.ambientT * 1.2) * 0.025;
+    if (!calm) {
+      // 四条边各一次 drawImage，光源来自缓存精灵而不是逐帧 shadowBlur
+      const strip = this.edgeGlow('#5cf0c2');
+      const band = 20 * this.glowScale;
+      ctx.globalAlpha = pulse * 1.6;
+      ctx.drawImage(strip, 0, 0, 1, 32, 0, 0, W, band);
+      ctx.save();
+      ctx.translate(0, H);
+      ctx.scale(1, -1);
+      ctx.drawImage(strip, 0, 0, 1, 32, 0, 0, W, band);
+      ctx.restore();
+      ctx.save();
+      ctx.translate(0, H);
+      ctx.rotate(-Math.PI / 2);
+      ctx.drawImage(strip, 0, 0, 1, 32, 0, 0, H, band);
+      ctx.restore();
+      ctx.save();
+      ctx.translate(W, 0);
+      ctx.rotate(Math.PI / 2);
+      ctx.drawImage(strip, 0, 0, 1, 32, 0, 0, H, band);
+      ctx.restore();
+      ctx.globalAlpha = 1;
+    }
     ctx.lineWidth = 1;
+    ctx.strokeStyle = `rgba(92,240,194,${pulse})`;
     ctx.strokeRect(6, 6, W - 12, H - 12);
+    if (!calm) {
+      // 内侧第二条更淡的线，把边框做成"灯管 + 反射"两层
+      ctx.strokeStyle = `rgba(199,125,255,${(pulse * 0.55).toFixed(4)})`;
+      ctx.strokeRect(10, 10, W - 20, H - 20);
+    }
   }
 
   private drawLaser(ctx: CanvasRenderingContext2D) {
@@ -4766,8 +5872,9 @@ export class Game {
       ctx.save();
       ctx.translate(b.x, b.y);
       const armedPulse = b.armed ? 0.45 + Math.sin(this.ambientT * 32) * 0.45 : 0;
-      ctx.shadowColor = b.armed ? '#facc15' : '#fb923c';
-      ctx.shadowBlur = b.armed ? 24 : 12;
+      // 缓存的 glow 精灵替代 shadowBlur：同样的外扩暖光，省掉每帧模糊
+      const bgr = b.r + (b.armed ? 26 : 14) * this.glowScale;
+      ctx.drawImage(this.glow(b.armed ? '#facc15' : '#fb923c', bgr), -bgr, -bgr, bgr * 2, bgr * 2);
       ctx.fillStyle = b.flash || (b.armed && armedPulse > 0.65) ? '#ffffff' : (b.armed ? '#facc15' : '#fb923c');
       ctx.beginPath();
       ctx.arc(0, 0, b.r, 0, TAU);
@@ -4794,8 +5901,8 @@ export class Game {
       ctx.save();
       ctx.translate(p.x, p.y);
       const col = p.kind === 'heal' ? '#34d399' : '#60a5fa';
-      ctx.shadowColor = col;
-      ctx.shadowBlur = 16;
+      const pgr = p.r + 14 * this.glowScale;
+      ctx.drawImage(this.glow(col, pgr), -pgr, -pgr, pgr * 2, pgr * 2);
       ctx.fillStyle = p.friendly ? '#ffffff' : col;
       this.poly(ctx, p.r, 6);
       ctx.fillStyle = '#ffffff';
@@ -4851,6 +5958,17 @@ export class Game {
       ctx.beginPath();
       ctx.arc(z.x, z.y, z.r, 0, TAU);
       ctx.stroke();
+      if (z.color === '#a855f7') {
+        const spin = this.reduceMotion ? 0.4 : this.ambientT * 3.2;
+        ctx.strokeStyle = this.hexA('#a855f7', 0.8 * t);
+        ctx.lineWidth = 2.5;
+        for (let i = 0; i < 2; i++) {
+          const start = spin + i * Math.PI;
+          ctx.beginPath();
+          ctx.arc(z.x, z.y, z.r * (0.46 + i * 0.16), start, start + Math.PI * 0.72);
+          ctx.stroke();
+        }
+      }
     }
     // black holes
     for (const s of this.singularities) {
@@ -4898,7 +6016,7 @@ export class Game {
     }
     // sniper aim lines
     for (const e of this.enemies) {
-      if (e.kind !== 'sniper' || e.spawnDelay > 0) continue;
+      if (e.dead || e.kind !== 'sniper' || e.spawnDelay > 0) continue;
       if (e.fuse > 0 && e.fuse < 0.9) {
         const a = e.phase;
         const alpha = 0.25 + (1 - e.fuse / 0.9) * 0.55;
@@ -5006,25 +6124,21 @@ export class Game {
       ctx.stroke();
     }
 
-    // under-glow
-    const pg = ctx.createRadialGradient(this.px, this.py, 0, this.px, this.py, 66);
-    pg.addColorStop(0, this.cheat ? 'rgba(255,209,102,0.16)' : 'rgba(126,249,224,0.13)');
-    pg.addColorStop(1, 'rgba(126,249,224,0)');
-    ctx.fillStyle = pg;
-    ctx.beginPath();
-    ctx.arc(this.px, this.py, 66, 0, TAU);
-    ctx.fill();
+    // under-glow —— 纯装饰的大半径填充，低档减半
+    const ur = 66 * this.glowScale;
+    const ug = this.cheat
+      ? this.radialSprite('ug:cheat', ur, 0, UNDERGLOW_CHEAT_STOPS)
+      : this.radialSprite('ug', ur, 0, UNDERGLOW_STOPS);
+    ctx.drawImage(ug, this.px - ur, this.py - ur, ur * 2, ur * 2);
 
-    // aura
+    // aura —— 半径就是 aura 的判定范围，不受画质系数影响
     if (s.aura > 0) {
       const radius = 78 + s.aura * 14;
-      const grad = ctx.createRadialGradient(this.px, this.py, radius * 0.4, this.px, this.py, radius);
-      grad.addColorStop(0, 'rgba(74,222,128,0)');
-      grad.addColorStop(1, `rgba(74,222,128,${0.16 + Math.sin(this.elapsed * 5) * 0.05})`);
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(this.px, this.py, radius, 0, TAU);
-      ctx.fill();
+      const a = 0.16 + Math.sin(this.elapsed * 5) * 0.05;
+      const sprite = this.radialSprite('aura', radius, 0.4, AURA_STOPS);
+      ctx.globalAlpha = a;
+      ctx.drawImage(sprite, this.px - radius, this.py - radius, radius * 2, radius * 2);
+      ctx.globalAlpha = 1;
     }
 
     // afterimages
@@ -5046,18 +6160,38 @@ export class Game {
     ctx.fillStyle = blink ? '#ffffff' : '#0f2f38';
     ctx.strokeStyle = blink ? '#ffffff' : '#7ef9e0';
     ctx.lineWidth = 3;
+    // 推进器尾焰：引擎座后方两条随机长度的短线，每帧闪烁，先画让机体压在上面
+    const pr = this.pr;
+    if (!blink) {
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = 'rgba(126,249,224,0.6)';
+      ctx.lineWidth = 2;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-pr * 0.85, -pr * 0.22);
+      ctx.lineTo(-pr * 0.85 - rand(4, 8), -pr * 0.22);
+      ctx.moveTo(-pr * 0.85, pr * 0.22);
+      ctx.lineTo(-pr * 0.85 - rand(4, 8), pr * 0.22);
+      ctx.stroke();
+      ctx.shadowBlur = 22;
+      ctx.strokeStyle = '#7ef9e0';
+      ctx.lineWidth = 3;
+    }
+    // 机体：尖头 → 外翼 → 腰缩 → 引擎座 → 腰缩 → 外翼，六点路径比三角箭头多一个"机身"的轮廓
     ctx.beginPath();
-    ctx.moveTo(this.pr + 8 - this.recoil, 0);
-    ctx.lineTo(-this.pr * 0.8, -this.pr * 0.92);
-    ctx.lineTo(-this.pr * 0.35, 0);
-    ctx.lineTo(-this.pr * 0.8, this.pr * 0.92);
+    ctx.moveTo(pr + 8 - this.recoil, 0);
+    ctx.lineTo(-pr * 0.7, -pr * 0.95);
+    ctx.lineTo(-pr * 0.4, -pr * 0.4);
+    ctx.lineTo(-pr * 0.85, 0);
+    ctx.lineTo(-pr * 0.4, pr * 0.4);
+    ctx.lineTo(-pr * 0.7, pr * 0.95);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
     ctx.shadowBlur = 14;
     ctx.fillStyle = '#e6fffb';
     ctx.beginPath();
-    ctx.arc(-1, 0, 3.6 + Math.sin(this.elapsed * 8) * 0.6, 0, TAU);
+    ctx.arc(-1, 0, 5 + Math.sin(this.elapsed * 8) * 0.6, 0, TAU);
     ctx.fill();
     if (this.muzzle > 0) {
       ctx.globalAlpha = this.muzzle;
@@ -5093,10 +6227,13 @@ export class Game {
     if (this.shieldLayer) {
       ctx.save();
       const pulse = 0.8 + Math.sin(this.elapsed * 6) * 0.15;
+      // 环形光晕精灵代替 shadowBlur，脉动用 globalAlpha 表达
+      const sr = this.pr + 31;
+      ctx.globalAlpha = 0.10 * pulse;
+      ctx.drawImage(this.ringGlow('#38f8d4', sr, (this.pr + 16) / sr), this.px - sr, this.py - sr, sr * 2, sr * 2);
+      ctx.globalAlpha = 1;
       ctx.strokeStyle = `rgba(56, 248, 212, ${0.45 * pulse})`;
       ctx.lineWidth = 2.5;
-      ctx.shadowColor = '#38f8d4';
-      ctx.shadowBlur = 15 * pulse;
       ctx.beginPath();
       ctx.arc(this.px, this.py, this.pr + 16, 0, TAU);
       ctx.stroke();
@@ -5116,14 +6253,16 @@ export class Game {
     // perfect window aura
     if (this.perfectWindow > 0) {
       const p = this.perfectWindow / (0.20 + this.stats.perfect * 0.06 + (this.cheat ? 0.08 : 0));
+      const ringR = this.pr + 14 + (1 - p) * 8;
+      const wr = ringR + 18;
+      ctx.globalAlpha = 0.12 * p;
+      ctx.drawImage(this.ringGlow('#a78bfa', wr, ringR / wr), this.px - wr, this.py - wr, wr * 2, wr * 2);
+      ctx.globalAlpha = 1;
       ctx.strokeStyle = `rgba(167,139,250,${0.55 * p})`;
       ctx.lineWidth = 2 + p * 3;
-      ctx.shadowColor = '#a78bfa';
-      ctx.shadowBlur = 18 * p;
       ctx.beginPath();
-      ctx.arc(this.px, this.py, this.pr + 14 + (1-p)*8, 0, TAU);
+      ctx.arc(this.px, this.py, ringR, 0, TAU);
       ctx.stroke();
-      ctx.shadowBlur = 0;
     }
     // dash ready ring
     if (this.dashCd <= 0) {
@@ -5251,6 +6390,7 @@ export class Game {
 
   private drawEnemies(ctx: CanvasRenderingContext2D) {
     for (const e of this.enemies) {
+      if (e.dead) continue;
       if (e.spawnDelay > 0) {
         const p = 1 - e.spawnDelay / (e.kind === 'boss' ? 1.1 : 0.55);
         ctx.strokeStyle = `rgba(255,80,110,${0.35 + p * 0.5})`;
@@ -5264,17 +6404,20 @@ export class Game {
         ctx.fill();
         continue;
       }
-      const flash = e.flash > 0;
+      const flash = e.flash > 0.25 && !this.reduceMotion;
       const wob = 1 + Math.sin(e.wobble) * 0.05;
       // Neon target lock-on reticle
       if (e.id === this.lockOnTargetId) {
+        // 光环走缓存精灵（旋转无关），虚线环与卡角保持锐利
+        const lr = e.r + 23;
+        ctx.globalAlpha = 0.16;
+        ctx.drawImage(this.ringGlow('#38f8d4', lr, (e.r + 13) / lr), e.x - lr, e.y - lr, lr * 2, lr * 2);
+        ctx.globalAlpha = 1;
         ctx.save();
         ctx.translate(e.x, e.y);
         ctx.rotate(this.ambientT * 2.8);
         ctx.strokeStyle = '#38f8d4';
         ctx.lineWidth = 1.8;
-        ctx.shadowColor = '#38f8d4';
-        ctx.shadowBlur = 10;
         // Rotating dashed reticle ring
         ctx.setLineDash([6, 6]);
         ctx.beginPath();
@@ -5302,8 +6445,7 @@ export class Game {
         ctx.rotate(this.ambientT * 1.6);
         ctx.strokeStyle = `rgba(255,209,102,${0.55 + Math.sin(this.ambientT * 6) * 0.25})`;
         ctx.lineWidth = 2.5;
-        ctx.shadowColor = '#ffd166';
-        ctx.shadowBlur = 16;
+        ctx.shadowBlur = 0;
         ctx.beginPath();
         for (let k = 0; k < 8; k++) {
           const a = (k / 8) * TAU;
@@ -5322,96 +6464,21 @@ export class Game {
       const isFrozen = e.freeze > 0;
       const isStopped = e.timeStop > 0;
       
-      ctx.shadowColor = isFrozen ? '#7dd3fc' : isStopped ? '#8b5cf6' : e.elite ? '#ffd166' : e.color;
-      ctx.shadowBlur = isFrozen || isStopped ? 20 : e.kind === 'boss' ? 34 : e.elite ? 22 : 14;
+      ctx.shadowBlur = 0;
       
-      const fill = flash ? '#ffffff' : isFrozen ? '#bae6fd' : isStopped ? '#c4b5fd' : e.color;
+      const fill = isFrozen ? '#bae6fd' : isStopped ? '#c4b5fd' : e.color;
       ctx.fillStyle = fill;
       ctx.strokeStyle = flash ? '#ffffff' : isFrozen ? '#38bdf8' : isStopped ? '#a78bfa' : 'rgba(255,255,255,0.55)';
       ctx.lineWidth = isFrozen ? 3 : 2;
       
       if (isStopped) ctx.globalAlpha = 0.6;
 
-      if (e.kind === 'grunt') {
-        ctx.rotate(e.wobble * 0.4);
-        this.poly(ctx, e.r * wob, 3);
-      } else if (e.kind === 'runner') {
-        ctx.rotate(e.angle);
-        ctx.beginPath();
-        ctx.moveTo(e.r * 1.3, 0);
-        ctx.lineTo(-e.r, -e.r * 0.8);
-        ctx.lineTo(-e.r * 0.4, 0);
-        ctx.lineTo(-e.r, e.r * 0.8);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-      } else if (e.kind === 'shooter') {
-        ctx.rotate(-e.wobble * 0.5);
-        this.poly(ctx, e.r * wob, 5);
-      } else if (e.kind === 'tank') {
-        ctx.rotate(e.wobble * 0.15);
-        ctx.beginPath();
-        ctx.roundRect(-e.r, -e.r, e.r * 2, e.r * 2, 6);
-        ctx.fill();
-        ctx.stroke();
-      } else if (e.kind === 'splitter') {
-        ctx.rotate(e.wobble * 0.5);
-        this.poly(ctx, e.r * wob, 4);
-        ctx.fillStyle = flash ? '#ffffff' : '#1a2e05';
-        this.poly(ctx, e.r * 0.42, 4);
-      } else if (e.kind === 'shielder') {
-        ctx.rotate(e.angle);
-        // body
-        ctx.beginPath();
-        ctx.arc(0, 0, e.r * 0.82, 0, TAU);
-        ctx.fill();
-        ctx.stroke();
-        // shield arc on the facing side
-        ctx.strokeStyle = flash ? '#ffffff' : '#bfdbfe';
-        ctx.lineWidth = 5;
-        ctx.beginPath();
-        ctx.arc(0, 0, e.r + 7, -1.15, 1.15);
-        ctx.stroke();
-        ctx.strokeStyle = 'rgba(191,219,254,0.35)';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.arc(0, 0, e.r + 12, -1.05, 1.05);
-        ctx.stroke();
-      } else if (e.kind === 'sniper') {
-        ctx.rotate(e.phase || e.angle);
-        ctx.beginPath();
-        ctx.moveTo(e.r * 1.5, 0);
-        ctx.lineTo(-e.r * 0.7, -e.r * 0.85);
-        ctx.lineTo(-e.r * 0.7, e.r * 0.85);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-      } else if (e.kind === 'healer') {
-        ctx.rotate(-e.wobble * 0.35);
-        this.poly(ctx, e.r * wob, 3);
-        ctx.strokeStyle = `rgba(52,211,153,${0.4 + Math.sin(this.ambientT * 4) * 0.25})`;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(0, 0, e.r + 9, 0, TAU);
-        ctx.stroke();
-      } else if (e.kind === 'bomber') {
-        const f = e.fuse >= 0 ? (Math.floor(e.fuse * 14) % 2 === 0 ? '#ffffff' : e.color) : fill;
-        ctx.fillStyle = f;
-        ctx.beginPath();
-        ctx.arc(0, 0, e.r * (e.fuse >= 0 ? 1.15 + Math.sin(e.fuse * 30) * 0.12 : wob), 0, TAU);
-        ctx.fill();
-        ctx.stroke();
-      } else if (e.kind === 'boss') {
-        ctx.rotate(e.phase * 0.6);
-        this.poly(ctx, e.r * wob, 6);
-        ctx.rotate(-e.phase * 1.4);
-        ctx.fillStyle = flash ? '#ffffff' : '#2b0316';
-        this.poly(ctx, e.r * 0.55, 6);
-        ctx.fillStyle = '#ffd166';
-        ctx.beginPath();
-        ctx.arc(0, 0, e.r * 0.2, 0, TAU);
-        ctx.fill();
-      }
+      // 受击 squash/stretch：命中瞬间横向拉伸、纵向压扁，几帧内回弹；Boss 体积大，幅度压到 40%
+      const hs = e.kind === 'boss' ? 1 + (e.hitScale - 1) * 0.4 : e.hitScale;
+      ctx.scale(hs, 2 - hs);
+
+      if (this.gfxTier === 'low') this.drawEnemyShapeLow(ctx, e, flash, fill, wob);
+      else this.drawEnemyShape(ctx, e, flash, fill, wob);
       ctx.restore();
       ctx.shadowBlur = 0;
 
@@ -5497,37 +6564,365 @@ export class Game {
     ctx.stroke();
   }
 
+  /**
+   * 高/中画质的敌人剪影。调用时 ctx 已 translate 到敌人中心并设好 fill/stroke/shadow。
+   * 每种敌人一个独立轮廓 + 一个内部细节，靠形状而非颗色就能分清。
+   */
+  private drawEnemyShape(ctx: CanvasRenderingContext2D, e: Enemy, flash: boolean, fill: string, wob: number) {
+    const r = e.r;
+    if (e.kind === 'grunt') {
+      // 菱形 + 内部 X：最普通的兵，给一个"十字靶"的轮廓
+      ctx.rotate(e.wobble * 0.4);
+      this.poly(ctx, r * wob, 4);
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.4, -r * 0.4); ctx.lineTo(r * 0.4, r * 0.4);
+      ctx.moveTo(r * 0.4, -r * 0.4); ctx.lineTo(-r * 0.4, r * 0.4);
+      ctx.stroke();
+    } else if (e.kind === 'runner') {
+      // 细长箭矢 + 尾部两条推进线
+      ctx.rotate(e.angle);
+      ctx.beginPath();
+      ctx.moveTo(r * 1.6, 0);
+      ctx.lineTo(-r * 0.8, -r * 0.55);
+      ctx.lineTo(-r * 0.45, 0);
+      ctx.lineTo(-r * 0.8, r * 0.55);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.7, -r * 0.3); ctx.lineTo(-r * 1.2, -r * 0.3);
+      ctx.moveTo(-r * 0.7, r * 0.3); ctx.lineTo(-r * 1.2, r * 0.3);
+      ctx.stroke();
+    } else if (e.kind === 'shooter') {
+      // 五边形 + 朝向玩家的矩形炮管
+      ctx.save();
+      ctx.rotate(-e.wobble * 0.5);
+      this.poly(ctx, r * wob, 5);
+      ctx.restore();
+      ctx.rotate(Math.atan2(this.py - e.y, this.px - e.x));
+      ctx.fillRect(r * 0.55, -2, r * 1.25, 4);
+      ctx.strokeRect(r * 0.55, -2, r * 1.25, 4);
+    } else if (e.kind === 'tank') {
+      // 粗描边六边形 + 十字装甲线
+      ctx.rotate(e.wobble * 0.15);
+      ctx.lineWidth = 5;
+      this.poly(ctx, r * wob, 6);
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.6, 0); ctx.lineTo(r * 0.6, 0);
+      ctx.moveTo(0, -r * 0.6); ctx.lineTo(0, r * 0.6);
+      ctx.stroke();
+    } else if (e.kind === 'splitter') {
+      // 两个半重叠圆 + 中间裂纹，预告"会分裂"
+      ctx.rotate(e.wobble * 0.5);
+      ctx.beginPath();
+      ctx.arc(-r * 0.3, 0, r * 0.65, 0, TAU);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(r * 0.3, 0, r * 0.65, 0, TAU);
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeStyle = flash ? '#ffffff' : '#1a2e05';
+      ctx.beginPath();
+      ctx.moveTo(0, -r * 0.6); ctx.lineTo(-r * 0.15, -r * 0.15); ctx.lineTo(r * 0.12, r * 0.12); ctx.lineTo(0, r * 0.6);
+      ctx.stroke();
+    } else if (e.kind === 'shielder') {
+      // 盾牌轮廓：面向玩家的一侧宽、背面收窄，前方保留护盾弧
+      ctx.rotate(e.angle);
+      ctx.beginPath();
+      ctx.moveTo(r * 0.6, -r * 0.8);
+      ctx.lineTo(r * 0.6, r * 0.8);
+      ctx.lineTo(-r * 0.2, r * 0.6);
+      ctx.lineTo(-r * 0.9, 0);
+      ctx.lineTo(-r * 0.2, -r * 0.6);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeStyle = flash ? '#ffffff' : '#bfdbfe';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.arc(0, 0, r + 7, -1.15, 1.15);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(191,219,254,0.35)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, r + 12, -1.05, 1.05);
+      ctx.stroke();
+    } else if (e.kind === 'sniper') {
+      // 圆环 + 十字线 + 中心点：一个活的十字靶，朝向射线方向
+      ctx.rotate(e.phase || e.angle);
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.7, 0, TAU);
+      ctx.fill();
+      ctx.stroke();
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(r * 0.4, 0); ctx.lineTo(r * 1.2, 0);
+      ctx.moveTo(-r * 0.4, 0); ctx.lineTo(-r * 1.2, 0);
+      ctx.moveTo(0, r * 0.4); ctx.lineTo(0, r * 1.2);
+      ctx.moveTo(0, -r * 0.4); ctx.lineTo(0, -r * 1.2);
+      ctx.stroke();
+      ctx.fillStyle = flash ? '#ffffff' : '#fff1f7';
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.18, 0, TAU);
+      ctx.fill();
+    } else if (e.kind === 'healer') {
+      // 加号 + 脉动环
+      ctx.rotate(-e.wobble * 0.35);
+      const t = r * 0.32;
+      ctx.fillRect(-t, -r, t * 2, r * 2);
+      ctx.fillRect(-r, -t, r * 2, t * 2);
+      ctx.strokeRect(-t, -r, t * 2, r * 2);
+      ctx.strokeRect(-r, -t, r * 2, t * 2);
+      ctx.strokeStyle = `rgba(52,211,153,${0.4 + Math.sin(this.ambientT * 4) * 0.25})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, r + 9, 0, TAU);
+      ctx.stroke();
+    } else if (e.kind === 'bomber') {
+      // 圆 + 顶部引信；引信点燃后闪白帧加六条星形辐射线
+      const lit = e.fuse >= 0;
+      const blinkOn = lit && Math.floor(e.fuse * 14) % 2 === 0;
+      ctx.fillStyle = lit ? (blinkOn ? '#ffffff' : e.color) : fill;
+      const br = r * (lit ? 1.15 + Math.sin(e.fuse * 30) * 0.12 : wob);
+      ctx.beginPath();
+      ctx.arc(0, 0, br, 0, TAU);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, -br - 4); ctx.lineTo(0, -br - 12);
+      ctx.stroke();
+      if (blinkOn) {
+        ctx.beginPath();
+        for (let k = 0; k < 6; k++) {
+          const a = (k / 6) * TAU + e.fuse * 6;
+          ctx.moveTo(Math.cos(a) * br * 1.1, Math.sin(a) * br * 1.1);
+          ctx.lineTo(Math.cos(a) * br * 1.6, Math.sin(a) * br * 1.6);
+        }
+        ctx.stroke();
+      }
+    } else if (e.kind === 'charger') {
+      // 三角体 + 前部两条牛角弧；蓄力时朝锁定方向闪烁，冲刺时拉长
+      const winding = e.stage === 2;
+      const dashing = e.stage === 3;
+      ctx.rotate(winding || dashing ? e.phase : e.angle);
+      if (winding) ctx.fillStyle = Math.floor(e.fuse * 12) % 2 === 0 ? '#ffffff' : fill;
+      const stretch = dashing ? 1.5 : winding ? 1.25 : 1.1;
+      ctx.beginPath();
+      ctx.moveTo(r * stretch, 0);
+      ctx.lineTo(-r * 0.7, -r * 0.8);
+      ctx.lineTo(-r * 0.7, r * 0.8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(r * 0.25, -r * 0.7, r * 0.45, Math.PI * 0.95, Math.PI * 1.65);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(r * 0.25, r * 0.7, r * 0.45, Math.PI * 0.35, Math.PI * 1.05);
+      ctx.stroke();
+    } else if (e.kind === 'nest') {
+      // 六边巢体 + 两个反向不同速的弧环，孵化临近时内核搏动
+      ctx.rotate(e.wobble * 0.12);
+      this.poly(ctx, r * wob, 6);
+      const pulse = e.fireTimer < 0.8 ? 0.5 + Math.sin(this.ambientT * 18) * 0.12 : 0.42;
+      ctx.fillStyle = flash ? '#ffffff' : '#083344';
+      this.poly(ctx, r * pulse, 6);
+      ctx.strokeStyle = flash ? '#ffffff' : '#22d3ee';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.78, this.ambientT * 1.4, this.ambientT * 1.4 + Math.PI * 1.25);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.6, -this.ambientT * 3.2, -this.ambientT * 3.2 + Math.PI * 0.9);
+      ctx.stroke();
+      ctx.fillStyle = '#22d3ee';
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.16, 0, TAU);
+      ctx.fill();
+    } else if (e.kind === 'boss') {
+      // 外层旋转八角 + 中层反转六边核 + 内核脉动圆 + 4 颗卫星
+      ctx.save();
+      ctx.rotate(e.phase * 0.6);
+      this.poly(ctx, r * 1.3 * wob, 8);
+      ctx.restore();
+      ctx.save();
+      ctx.rotate(-e.phase * 0.8);
+      ctx.fillStyle = flash ? '#ffffff' : '#2b0316';
+      this.poly(ctx, r * 0.72, 6);
+      ctx.restore();
+      ctx.fillStyle = '#ffd166';
+      ctx.beginPath();
+      ctx.arc(0, 0, r * (0.2 + Math.sin(this.ambientT * 6) * 0.035), 0, TAU);
+      ctx.fill();
+      ctx.rotate(e.phase * 2);
+      ctx.fillStyle = flash ? '#ffffff' : '#ff8fa3';
+      for (let k = 0; k < 4; k++) {
+        ctx.beginPath();
+        ctx.arc(Math.cos(k * Math.PI / 2) * r * 1.02, Math.sin(k * Math.PI / 2) * r * 1.02, r * 0.13, 0, TAU);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+  }
+
+  /** 低画质保留的简化剪影（改动前的原版造型），路径指令更少 */
+  private drawEnemyShapeLow(ctx: CanvasRenderingContext2D, e: Enemy, flash: boolean, fill: string, wob: number) {
+    if (e.kind === 'grunt') {
+      ctx.rotate(e.wobble * 0.4);
+      this.poly(ctx, e.r * wob, 3);
+    } else if (e.kind === 'runner') {
+      ctx.rotate(e.angle);
+      ctx.beginPath();
+      ctx.moveTo(e.r * 1.3, 0);
+      ctx.lineTo(-e.r, -e.r * 0.8);
+      ctx.lineTo(-e.r * 0.4, 0);
+      ctx.lineTo(-e.r, e.r * 0.8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else if (e.kind === 'shooter') {
+      ctx.rotate(-e.wobble * 0.5);
+      this.poly(ctx, e.r * wob, 5);
+    } else if (e.kind === 'tank') {
+      ctx.rotate(e.wobble * 0.15);
+      ctx.beginPath();
+      ctx.roundRect(-e.r, -e.r, e.r * 2, e.r * 2, 6);
+      ctx.fill();
+      ctx.stroke();
+    } else if (e.kind === 'splitter') {
+      ctx.rotate(e.wobble * 0.5);
+      this.poly(ctx, e.r * wob, 4);
+      ctx.fillStyle = flash ? '#ffffff' : '#1a2e05';
+      this.poly(ctx, e.r * 0.42, 4);
+    } else if (e.kind === 'shielder') {
+      ctx.rotate(e.angle);
+      // body
+      ctx.beginPath();
+      ctx.arc(0, 0, e.r * 0.82, 0, TAU);
+      ctx.fill();
+      ctx.stroke();
+      // shield arc on the facing side
+      ctx.strokeStyle = flash ? '#ffffff' : '#bfdbfe';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.arc(0, 0, e.r + 7, -1.15, 1.15);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(191,219,254,0.35)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, e.r + 12, -1.05, 1.05);
+      ctx.stroke();
+    } else if (e.kind === 'sniper') {
+      ctx.rotate(e.phase || e.angle);
+      ctx.beginPath();
+      ctx.moveTo(e.r * 1.5, 0);
+      ctx.lineTo(-e.r * 0.7, -e.r * 0.85);
+      ctx.lineTo(-e.r * 0.7, e.r * 0.85);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else if (e.kind === 'healer') {
+      ctx.rotate(-e.wobble * 0.35);
+      this.poly(ctx, e.r * wob, 3);
+      ctx.strokeStyle = `rgba(52,211,153,${0.4 + Math.sin(this.ambientT * 4) * 0.25})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, e.r + 9, 0, TAU);
+      ctx.stroke();
+    } else if (e.kind === 'bomber') {
+      const f = e.fuse >= 0 ? (Math.floor(e.fuse * 14) % 2 === 0 ? '#ffffff' : e.color) : fill;
+      ctx.fillStyle = f;
+      ctx.beginPath();
+      ctx.arc(0, 0, e.r * (e.fuse >= 0 ? 1.15 + Math.sin(e.fuse * 30) * 0.12 : wob), 0, TAU);
+      ctx.fill();
+      ctx.stroke();
+    } else if (e.kind === 'charger') {
+      // 冲锋者：弹头形，蓄力时朝锁定方向闪烁，冲刺时拉长
+      const winding = e.stage === 2;
+      const dashing = e.stage === 3;
+      ctx.rotate(winding || dashing ? e.phase : e.angle);
+      if (winding) ctx.fillStyle = Math.floor(e.fuse * 12) % 2 === 0 ? '#ffffff' : fill;
+      const stretch = dashing ? 1.5 : winding ? 1.25 : 1.1;
+      ctx.beginPath();
+      ctx.moveTo(e.r * stretch, 0);
+      ctx.lineTo(-e.r * 0.7, -e.r * 0.9);
+      ctx.lineTo(-e.r * 0.35, 0);
+      ctx.lineTo(-e.r * 0.7, e.r * 0.9);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else if (e.kind === 'nest') {
+      // 孵化巢：六边巢体，孵化临近时内核搏动
+      ctx.rotate(e.wobble * 0.12);
+      this.poly(ctx, e.r * wob, 6);
+      const pulse = e.fireTimer < 0.8 ? 0.5 + Math.sin(this.ambientT * 18) * 0.12 : 0.42;
+      ctx.fillStyle = flash ? '#ffffff' : '#083344';
+      this.poly(ctx, e.r * pulse, 6);
+      ctx.fillStyle = '#22d3ee';
+      ctx.beginPath();
+      ctx.arc(0, 0, e.r * 0.16, 0, TAU);
+      ctx.fill();
+    } else if (e.kind === 'boss') {
+      ctx.rotate(e.phase * 0.6);
+      this.poly(ctx, e.r * wob, 6);
+      ctx.rotate(-e.phase * 1.4);
+      ctx.fillStyle = flash ? '#ffffff' : '#2b0316';
+      this.poly(ctx, e.r * 0.55, 6);
+      ctx.fillStyle = '#ffd166';
+      ctx.beginPath();
+      ctx.arc(0, 0, e.r * 0.2, 0, TAU);
+      ctx.fill();
+    }
+  }
+
   private drawBullets(ctx: CanvasRenderingContext2D) {
     ctx.lineCap = 'round';
     for (const b of this.bullets) {
-      if (b.trail.length > 1) {
-        ctx.strokeStyle = b.crit ? 'rgba(255,224,102,0.3)' : 'rgba(126,249,224,0.24)';
+      // 环形缓冲读取轨迹：从最旧点画到最新点，再连到弹头
+      if (b.trailLen > 1) {
+        ctx.strokeStyle = b.trailColor ? this.hexA(b.trailColor, 0.5) : b.crit ? 'rgba(255,224,102,0.5)' : 'rgba(126,249,224,0.5)';
         ctx.lineWidth = b.r * 1.6;
         ctx.beginPath();
-        ctx.moveTo(b.trail[0].x, b.trail[0].y);
-        for (const p of b.trail) ctx.lineTo(p.x, p.y);
+        const start = (b.trailHead - b.trailLen + TRAIL_LEN * 2) % TRAIL_LEN;
+        for (let k = 0; k < b.trailLen; k++) {
+          const p = b.trail[(start + k) % TRAIL_LEN];
+          if (k === 0) ctx.moveTo(p.x, p.y);
+          else ctx.lineTo(p.x, p.y);
+        }
         ctx.lineTo(b.x, b.y);
         ctx.stroke();
       }
-      const gr = b.r * 3;
-      const c = this.glow(b.crit ? '#ffe066' : '#7ef9e0', gr);
+      // 精灵半径收紧：glow 1.8x + 实心 1.2x，弹头是一个有边的亮点而不是一团雾
+      const gr = b.r * 1.8;
+      const bulletColor = b.trailColor ?? (b.crit ? '#ffe066' : '#7ef9e0');
+      const c = this.glow(bulletColor, gr);
       ctx.drawImage(c, b.x - gr, b.y - gr, gr * 2, gr * 2);
-      ctx.fillStyle = b.crit ? '#fff4c2' : '#dffff8';
+      ctx.fillStyle = b.trailColor ?? (b.crit ? '#fff4c2' : '#dffff8');
       ctx.beginPath();
-      ctx.arc(b.x, b.y, b.r, 0, TAU);
+      ctx.arc(b.x, b.y, b.r * 1.2, 0, TAU);
       ctx.fill();
     }
   }
 
   private drawEnemyBullets(ctx: CanvasRenderingContext2D) {
+    ctx.lineWidth = 1;
     for (const b of this.ebullets) {
-      const gr = b.r * 3.2;
+      const gr = b.r * 1.5;
       const c = this.glow(b.color, gr);
       ctx.drawImage(c, b.x - gr, b.y - gr, gr * 2, gr * 2);
       ctx.fillStyle = b.color;
       ctx.beginPath();
       ctx.arc(b.x, b.y, b.r, 0, TAU);
       ctx.fill();
+      // 1px 描边环：敌弹在亮色粒子上也有硬边，可读性不靠 glow 撑
+      ctx.strokeStyle = b.color;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r + 1.5, 0, TAU);
+      ctx.stroke();
       ctx.fillStyle = 'rgba(255,255,255,0.85)';
       ctx.beginPath();
       ctx.arc(b.x, b.y, b.r * 0.42, 0, TAU);
@@ -5565,6 +6960,12 @@ export class Game {
   }
 
   private drawParticles(ctx: CanvasRenderingContext2D, layer: 'under' | 'over') {
+    // over 层整体走 additive：霓虹粒子互相叠加才会"发亮"而不是互相遮挡。
+    // reduceMotion 下跳过，避免高对比度的亮斑闪烁。
+    const additive = layer === 'over' && !this.reduceMotion;
+    if (additive) ctx.globalCompositeOperation = 'lighter';
+    // additive 层的 alpha 上限：密集粒子叠加到纯白后就分不清弹幕，压到 0.7 留出余量
+    const aCap = additive ? 0.7 : 1;
     for (const p of this.particles) {
       const t = p.life / p.maxLife;
       if (p.kind === 'ring') {
@@ -5580,9 +6981,29 @@ export class Game {
         continue;
       }
       if (layer !== 'over') continue;
-      ctx.globalAlpha = clamp(t, 0, 1);
+      if (p.kind === 'shockwave') {
+        // 扩散进度 0 → 1：环变大、描边变粗、alpha 二次衰减。不用 shadowBlur。
+        const prog = 1 - t;
+        ctx.strokeStyle = p.color;
+        ctx.globalAlpha = Math.min(aCap, t * t * 0.8);
+        ctx.lineWidth = 1 + prog * 3.6;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size * (0.22 + prog * 1.2), 0, TAU);
+        ctx.stroke();
+        continue;
+      }
+      ctx.globalAlpha = clamp(t, 0, aCap);
       ctx.fillStyle = p.color;
-      if (p.kind === 'shard') {
+      if (p.kind === 'impact') {
+        // 沿速度方向拉伸的亮条，越快拉得越长
+        const sp = Math.hypot(p.vx, p.vy);
+        const len = clamp(sp * 0.022, 2.5, 15);
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(Math.atan2(p.vy, p.vx));
+        ctx.fillRect(-len, -p.size * 0.3, len * 2, p.size * 0.6);
+        ctx.restore();
+      } else if (p.kind === 'shard') {
         ctx.save();
         ctx.translate(p.x, p.y);
         ctx.rotate(p.rot);
@@ -5599,21 +7020,64 @@ export class Game {
         ctx.fill();
       }
     }
+    if (additive) ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = 1;
+  }
+
+  private drawLightningArcs(ctx: CanvasRenderingContext2D) {
+    if (!this.lightningArcs.length) return;
+    ctx.save();
+    if (!this.reduceMotion) ctx.globalCompositeOperation = 'lighter';
+    ctx.lineCap = 'round';
+    for (const arc of this.lightningArcs) {
+      const alpha = clamp(arc.life / 0.14, 0, 1);
+      const dx = arc.x2 - arc.x1;
+      const dy = arc.y2 - arc.y1;
+      const len = Math.hypot(dx, dy) || 1;
+      const px = -dy / len;
+      const py = dx / len;
+      const segments = this.reduceMotion ? 1 : 3;
+      ctx.strokeStyle = `rgba(253,224,71,${(alpha * (this.reduceMotion ? 0.55 : 0.95)).toFixed(3)})`;
+      ctx.lineWidth = this.reduceMotion ? 1.5 : 2.5;
+      ctx.beginPath();
+      ctx.moveTo(arc.x1, arc.y1);
+      for (let i = 1; i < segments; i++) {
+        const t = i / segments;
+        const jitter = rand(-14, 14);
+        ctx.lineTo(arc.x1 + dx * t + px * jitter, arc.y1 + dy * t + py * jitter);
+      }
+      ctx.lineTo(arc.x2, arc.y2);
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   private drawTexts(ctx: CanvasRenderingContext2D) {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+    // 顿帧期把数字再放大一点并悬停，让"这一下打得很重"读得出来
+    const stopBoost = this.hitStop > 0 && !this.reduceMotion ? 1.1 : 1;
     for (const t of this.texts) {
       const a = clamp(t.life * 2, 0, 1);
       ctx.globalAlpha = a;
       ctx.font = `800 ${t.size}px "Rajdhani", system-ui, sans-serif`;
       ctx.lineWidth = 4;
       ctx.strokeStyle = 'rgba(0,0,0,0.6)';
-      ctx.strokeText(t.text, t.x, t.y);
       ctx.fillStyle = t.color;
-      ctx.fillText(t.text, t.x, t.y);
+      // spawn pop：出生后 0.12s 内从 1.3 收到 1.0
+      const age = t.maxLife - t.life;
+      const pop = (age < 0.12 ? 1.3 - 0.3 * (age / 0.12) : 1) * stopBoost;
+      if (pop > 1.001) {
+        ctx.save();
+        ctx.translate(t.x, t.y);
+        ctx.scale(pop, pop);
+        ctx.strokeText(t.text, 0, 0);
+        ctx.fillText(t.text, 0, 0);
+        ctx.restore();
+      } else {
+        ctx.strokeText(t.text, t.x, t.y);
+        ctx.fillText(t.text, t.x, t.y);
+      }
     }
     ctx.globalAlpha = 1;
   }
